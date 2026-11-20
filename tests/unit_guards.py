@@ -4102,6 +4102,47 @@ class FakeAppServer:
             'threadId': thread_id, 'turn': {'id': 'turn-1', 'status': 'completed'}}})
 
 
+def test_the_codex_launcher_uses_extension_discovery() -> None:
+    """The launcher must not pin an old npm CLI ahead of extension discovery."""
+    import subprocess
+
+    root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    with tempfile.TemporaryDirectory(prefix='codex-launcher-') as directory:
+        extension_dir = directory + '/.vscode/extensions'
+        bundled_dir = extension_dir + '/openai.chatgpt-26.1117.31558/bin/macos-aarch64'
+        path_dir = directory + '/bin'
+        os.makedirs(bundled_dir)
+        os.makedirs(path_dir)
+        for path, label in ((bundled_dir + '/codex', 'bundled'),
+                            (path_dir + '/codex', 'path'),
+                            (directory + '/override', 'override')):
+            with open(path, 'w') as handle:
+                handle.write(f'#!/bin/sh\nprintf "{label}\\n"\n')
+            os.chmod(path, 0o700)
+
+        environment = os.environ.copy()
+        environment['HOME'] = directory
+        environment['PATH'] = path_dir + ':/usr/bin:/bin'
+        environment.pop('CROSS_AGENT_REAL_CODEX', None)
+
+        def launch() -> str:
+            result = subprocess.run(
+                [root_dir + '/codex-shim.sh', '--version'], env=environment,
+                capture_output=True, text=True, timeout=10,
+            )
+            check('Codex launcher exits successfully', result.returncode == 0,
+                  result.stderr[:200])
+            return result.stdout.strip()
+
+        check('Codex launcher prefers the extension CLI over npm on PATH',
+              launch() == 'bundled')
+        environment['CROSS_AGENT_REAL_CODEX'] = directory + '/override'
+        check('Codex launcher preserves an explicit CLI override', launch() == 'override')
+        environment.pop('CROSS_AGENT_REAL_CODEX')
+        shutil.rmtree(extension_dir)
+        check('Codex launcher falls back to PATH without an extension', launch() == 'path')
+
+
 def _codex_shim():
     from cross_agent_mcp.appserver_shim import CodexAppServerShim
     shim = CodexAppServerShim.__new__(CodexAppServerShim)
@@ -8044,6 +8085,7 @@ def test_a_cli_turn_that_ran_quickly_is_not_reported_as_undelivered() -> None:
 
 
 def run_all() -> None:
+    test_the_codex_launcher_uses_extension_discovery()
     test_the_suite_writes_nowhere_near_the_real_bridge()
     test_busy_lock_is_exclusive()
     test_busy_lock_release_respects_owner()
