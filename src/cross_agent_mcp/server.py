@@ -465,16 +465,31 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
             'awaiting_approval': session.get('awaiting_approval'),
         }
 
+    def _describe_unreachable_panel(shim: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            'shim_pid': shim.get('pid'),
+            'started_at': shim.get('started_at'),
+            'socket': shim.get('socket'),
+            # the conversations that process holds open; empty for a shim from before the
+            # registration listed them
+            'session_ids': shim.get('sessions') or [],
+            'error': shim.get('unreachable_error'),
+            'repairs_itself': uihook.is_self_repairing(shim),
+        }
+
     panels: Dict[str, Any] = {}
     for name in config.AGENTS:
         sessions = (await _run_blocking(uihook.find_live_sessions, name)
                     if uihook.is_enabled() else [])
         foreign = (await _run_blocking(uihook.find_foreign_sessions, name)
                    if uihook.is_enabled() else [])
+        unreachable = (await _run_blocking(uihook.unreachable_shims, name)
+                       if uihook.is_enabled() and name != config.AGENT_COPILOT else [])
         panels[name] = {
             'selected_session_id': sessions[0]['session_id'] if sessions else None,
             'open_sessions': [_describe_panel_session(s) for s in sessions],
             'other_window_sessions': [_describe_panel_session(s) for s in foreign],
+            'unreachable_panels': [_describe_unreachable_panel(s) for s in unreachable],
         }
 
     return {
@@ -504,7 +519,12 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
                      'with no session_id would land. Use pin_agent_session to force a different '
                      'one. other_window_sessions are panels open in OTHER editor windows: they '
                      'are never chosen automatically, but naming one in session_id delivers to '
-                     'it through its panel. A session in neither list ' +
+                     'it through its panel. unreachable_panels are panel processes that are '
+                     'alive but whose bridge socket does not answer: they are not closed panels, '
+                     'and a session they hold is never resumed over the CLI (that would be a '
+                     'second writer beside the panel). A panel rebuilds its own socket within '
+                     'seconds; one that stays listed has a problem a window reload clears. '
+                     'A session in none of the lists ' +
                      ('is refused: CROSS_AGENT_DISABLE_HEADLESS is set, so no headless CLI is '
                       'ever started.' if config.DISABLE_HEADLESS else
                       'falls back to a headless CLI resume the panel will not show.')),

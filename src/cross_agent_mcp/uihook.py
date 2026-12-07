@@ -14,20 +14,35 @@ falling through to a headless CLI resume that the owning panel then rejects as a
 writer on the same transcript.
 """
 
+import contextlib
 import glob
 import json
 import logging
 import os
 import socket
+import stat
+import time
 from typing import Any, Dict, List, Optional
 
 from . import config
-from .panel import REGISTRY_DIR, process_ancestry
+from .panel import (NODE_NAME, REGISTRY_DIR, boot_session, process_age_seconds,
+                    process_ancestry, process_start_marker)
 
 
 logger = logging.getLogger('cross_agent_mcp.uihook')
 
 CONNECT_TIMEOUT_SECONDS = 3
+
+# A shim whose listener stopped answering notices within a few seconds and rebuilds it. A caller
+# that needs that shim waits this long for it, polling at the second interval, before concluding
+# the shim is unreachable. Only a shim that repairs itself is waited for.
+REPAIR_GRACE_SECONDS = 20
+REPAIR_POLL_SECONDS = 1
+
+# A registration names the process that wrote it, and a process cannot be older than its own
+# registration. A process found to have started later than this after the record says it did is
+# something else that was given the pid.
+PROCESS_START_TOLERANCE_SECONDS = 30
 
 UI_HOOK_AUTO = 'auto'
 UI_HOOK_OFF = 'off'
@@ -42,22 +57,65 @@ def _is_pid_alive(pid: int) -> bool:
     return True
 
 
+def _is_this_node(record: Dict[str, Any]) -> bool:
+    """Whether a registration was written by a process of this kernel since it booted.
+
+    A home directory shared between nodes holds every node's registrations, and a pid or a
+    socket path means something only to the kernel that issued it: read here, another node's
+    pid names an unrelated process or none, and its socket does not exist. The same goes for a
+    record left by an earlier boot of this very machine.
+
+    Decided by the boot id, not the hostname: a laptop's hostname follows the network it is on,
+    and a shim that was started on one network would be called foreign - and its panel lost -
+    after moving to another. The hostname is only the fallback where no boot id can be read
+    on one side. A record from before either was recorded can only have been written by the
+    one machine that used to read it.
+    """
+    boot, mine = record.get('boot'), boot_session()
+    if boot and mine:
+        return boot == mine
+    host = record.get('host')
+    return not host or host == NODE_NAME
+
+
+def _forget_shim(path: str, record: Dict[str, Any]) -> None:
+    """Remove the registration of a shim that is gone, and the socket it left behind."""
+    with contextlib.suppress(OSError):
+        os.remove(path)
+    socket_path = record.get('socket')
+    # A record from before the node was recorded may sit in a shared home next to a socket that
+    # another machine's shim is still using; only the record was ever this code's to remove.
+    if isinstance(socket_path, str) and socket_path and (record.get('boot') or record.get('host')):
+        # only a socket: a registration is a file a person can edit, and what it names is not
+        # something to delete on its say-so
+        with contextlib.suppress(OSError):
+            if stat.S_ISSOCK(os.lstat(socket_path).st_mode):
+                os.remove(socket_path)
+
+
 def list_shims(agent: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Every registered panel shim, with dead registrations cleaned up."""
+    """Every panel shim registered by a live process of this machine.
+
+    A shim is listed whether or not its socket answers: a live process whose listener is
+    unreachable is a different thing from a panel that closed, and only the first still holds
+    its conversations. Telling them apart takes a connect, which belongs to the caller; what is
+    settled here is only that the process exists. Registrations of other machines are skipped
+    and left alone, and those of dead processes are cleaned up.
+    """
     shims: List[Dict[str, Any]] = []
     for path in glob.glob(REGISTRY_DIR + '*.json'):
         try:
             with open(path, 'r', encoding='utf-8') as f:
                 record = json.load(f)
+            pid = int(record.get('pid', -1))
         except Exception:
             continue
 
-        pid = int(record.get('pid', -1))
-        if not _is_pid_alive(pid) or not os.path.exists(record.get('socket', '')):
-            try:
-                os.remove(path)
-            except OSError:
-                pass
+        if not _is_this_node(record):
+            continue
+
+        if not _is_pid_alive(pid):
+            _forget_shim(path, record)
             continue
 
         if agent and record.get('agent') != agent:
@@ -69,6 +127,32 @@ def list_shims(agent: Optional[str] = None) -> List[Dict[str, Any]]:
         from . import copilot_transport
         shims.extend(copilot_transport.list_shims())
     return shims
+
+
+def is_self_repairing(shim: Dict[str, Any]) -> bool:
+    """Whether the shim rebuilds its own listener. Only a shim that does is worth waiting for."""
+    return bool(shim.get('instance'))
+
+
+def _is_original_process(shim: Dict[str, Any]) -> Optional[bool]:
+    """Whether the process behind a pid is the one that wrote the registration.
+
+    None when that cannot be told - `ps` failed, or the record carries no start time - and the
+    answer is then never "no".
+
+    Where the kernel keeps a start time that no clock adjustment moves (Linux), that decides. The
+    comparison of wall-clock times below is only the fallback: a clock stepped by more than its
+    tolerance after the shim registered would otherwise make a live shim look like a stranger.
+    """
+    pid = int(shim.get('pid') or -1)
+    recorded, current = shim.get('process'), process_start_marker(pid)
+    if recorded and current:
+        return recorded == current
+    started_at = shim.get('started_at')
+    age = process_age_seconds(pid)
+    if started_at is None or age is None:
+        return None
+    return time.time() - age <= float(started_at) + PROCESS_START_TOLERANCE_SECONDS
 
 
 def find_local_shims(agent: str) -> List[Dict[str, Any]]:
@@ -135,7 +219,8 @@ def _request(socket_path: str, payload: Dict[str, Any], timeout: float) -> Dict[
                 break
             buffer += chunk
         if not buffer:
-            return {'ok': False, 'error': 'shim closed the connection without answering'}
+            return {'ok': False, 'is_unreachable': True,
+                    'error': 'shim closed the connection without answering'}
         return json.loads(buffer.split(b'\n', 1)[0].decode('utf-8'))
     finally:
         try:
@@ -144,14 +229,107 @@ def _request(socket_path: str, payload: Dict[str, Any], timeout: float) -> Dict[
             pass
 
 
+def _reread_socket(shim: Dict[str, Any]) -> Dict[str, Any]:
+    """The shim as its registration describes it now.
+
+    A shim that rebuilds its listener may put it somewhere else - on the same path normally,
+    elsewhere if that directory is unusable - and the registration is what names it. Only the
+    socket is taken from the new record, and only if it is the same process that wrote it.
+    """
+    try:
+        with open(str(shim.get('registry_path')), 'r', encoding='utf-8') as f:
+            record = json.load(f)
+        # the same process, not merely the same pid: one that exited may have had it reused
+        if (record.get('pid') == shim.get('pid') and record.get('socket')
+                and record.get('instance') == shim.get('instance')):
+            return {**shim, 'socket': record['socket']}
+    except Exception:
+        pass
+    return shim
+
+
+def _request_through_repair(shim: Dict[str, Any], payload: Dict[str, Any],
+                            timeout: float) -> Dict[str, Any]:
+    """`_request`, riding out a listener the shim is in the middle of rebuilding.
+
+    PanelUnreachable means nothing was sent, so asking again can never deliver a message twice,
+    and an `await` is a question that can be asked as often as anyone likes. A shim that is
+    gone, or too old to repair itself, is not waited for.
+    """
+    current = shim
+    waits_until = time.monotonic() + (REPAIR_GRACE_SECONDS if is_self_repairing(shim) else 0)
+    while True:
+        try:
+            return _request(current['socket'], payload, timeout)
+        except PanelUnreachable:
+            if time.monotonic() >= waits_until or not _is_pid_alive(int(shim.get('pid') or -1)):
+                raise
+        time.sleep(REPAIR_POLL_SECONDS)
+        current = _reread_socket(current)
+
+
 def read_status(shim: Dict[str, Any]) -> Dict[str, Any]:
+    """The shim's status, or `ok: false`. `is_unreachable` marks an answer that never came.
+
+    Kept apart from a shim that answered with an error: the first says nothing about what the
+    shim holds, the second is the shim speaking.
+    """
     try:
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, {'op': 'status'}, CONNECT_TIMEOUT_SECONDS)
         return _request(shim['socket'], {'op': 'status'}, CONNECT_TIMEOUT_SECONDS)
     except Exception as e:
-        return {'ok': False, 'error': f'{type(e).__name__}: {e}'}
+        return {'ok': False, 'is_unreachable': True, 'error': f'{type(e).__name__}: {e}'}
+
+
+def _unreachable_among(shims: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    found: List[Dict[str, Any]] = []
+    for shim in shims:
+        if shim.get('transport') == 'copilot-ahp' or not shim.get('registry_path'):
+            continue
+        # Any answer but a good one: a shim that replies with an error is no more usable than one
+        # that does not reply, and its process still has the conversation open.
+        status = read_status(shim)
+        if status.get('ok'):
+            continue
+        if _is_original_process(shim) is False:
+            logger.info(f'unreachable_shims [stale]: pid={shim.get("pid")} now belongs to '
+                        'another process; registration removed')
+            _forget_shim(str(shim['registry_path']), shim)
+            continue
+        shim['unreachable_error'] = status.get('error')
+        found.append(shim)
+    return found
+
+
+def unreachable_shims(agent: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Live panel processes of this machine that are registered but cannot be talked to.
+
+    These are not closed panels. The process exists, and with it the agent and whatever
+    conversations it has open - which is exactly why a headless resume of one of them fails
+    with `thread already has an active writer`. A registration whose pid has been given to an
+    unrelated process is not one of them, and is cleaned up instead.
+    """
+    return _unreachable_among(list_shims(agent))
+
+
+def registered_holders(agent: str, session_id: str) -> List[Dict[str, Any]]:
+    """Live panel processes of this machine whose registration lists the session.
+
+    The registration lists the sessions its shim hosts, which is what makes the question
+    answerable without the socket - and costs a read of the registry, no connection. A shim
+    from before it did so is never named: nothing is known about what it holds, and refusing
+    on a guess would block resumes that are fine.
+    """
+    wanted = str(session_id).lower()
+    return [s for s in list_shims(agent)
+            if wanted in {str(i).lower() for i in s.get('sessions') or []}]
+
+
+def find_unreachable_owner(agent: str, session_id: str) -> Optional[Dict[str, Any]]:
+    """The live panel process that holds this session open but cannot be reached, if any."""
+    return next(iter(_unreachable_among(registered_holders(agent, session_id))), None)
 
 
 def read_presence(shim: Dict[str, Any], session_id: str) -> Dict[str, Any]:
@@ -352,7 +530,7 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
-        return _request(shim['socket'], payload, timeout + CONNECT_TIMEOUT_SECONDS)
+        return _request_through_repair(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
     except PanelUnreachable as e:
         logger.error(f'send [unreachable]: {e}')
         return {'ok': False, 'accepted': False, 'error': f'panel shim unreachable: {e}'}
@@ -375,7 +553,7 @@ def await_turn(shim: Dict[str, Any], injection_id: str, timeout: int) -> Dict[st
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
-        return _request(shim['socket'], payload, timeout + CONNECT_TIMEOUT_SECONDS)
+        return _request_through_repair(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
     except Exception as e:
         logger.error(f'await_turn [exception]: {injection_id} {e}')
         return {'ok': False, 'error': f'{type(e).__name__}: {e}', 'is_transport_error': True}

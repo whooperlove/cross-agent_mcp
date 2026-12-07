@@ -61,6 +61,33 @@ FRONT_DIR: str = HOME_DIR + 'fronts/'
 # delivery records older than this are pruned when the directory is read
 DELIVERY_TTL_SECONDS: int = get_env_int('CROSS_AGENT_DELIVERY_TTL', 7 * 24 * 3600)
 
+
+def _default_runtime_dir() -> str:
+    """Where a panel shim's listening socket lives: storage local to the node it runs on.
+
+    A unix socket is an endpoint of one kernel. The state tree above is the opposite - an
+    installation may keep it on a network filesystem that several nodes share - and there a
+    pathname is the one part of a socket the filesystem's own caching and every other node can
+    reach. A shim whose listener was still accepting, and whose own pathname still existed,
+    answered every connect with ECONNREFUSED, and nothing about it said so. The registration
+    (discovery metadata) stays in the state tree; only the socket lives here.
+
+    Always a directory named for the user, so two accounts never share one. The short fallback
+    keeps the full socket path under the 104-byte limit macOS puts on it.
+    """
+    explicit = get_env_optional('CROSS_AGENT_RUNTIME_DIR')
+    if explicit:
+        # absolute: the record carries this path to every bridge, whatever its working directory
+        return os.path.abspath(os.path.expanduser(explicit))
+    xdg = os.environ.get('XDG_RUNTIME_DIR') or ''
+    if xdg and os.path.isabs(xdg):
+        return os.path.join(xdg, 'cross-agent')
+    return FALLBACK_RUNTIME_DIR.rstrip('/')
+
+
+FALLBACK_RUNTIME_DIR: str = f'/tmp/cross-agent-{os.getuid()}/'
+RUNTIME_DIR: str = _default_runtime_dir().rstrip('/') + '/'
+
 # agent session stores
 CLAUDE_HOME_DIR: str = os.path.expanduser(get_env_str('CLAUDE_CONFIG_DIR', '~/.claude')) + '/'
 CLAUDE_PROJECTS_DIR: str = CLAUDE_HOME_DIR + 'projects/'
@@ -292,6 +319,31 @@ def secure_makedirs(path: str) -> None:
             'supports it.') from e
 
 
+def secure_runtime_dir(path: str) -> None:
+    """Create - or vet - the node-local directory a socket is bound in. Raises if it is not ours.
+
+    Stricter than `secure_makedirs`, because this may be a name in a shared, world-writable
+    place such as /tmp, where another account can have created it first. A directory that is
+    someone else's, or a symlink, is refused rather than chmod-ed into shape: chmod follows the
+    link, and a directory we do not own is one we cannot make private.
+    """
+    path = path.rstrip('/')
+    if is_protected_path(path):
+        raise ValueError(
+            f'{path} resolves to {os.path.realpath(path)}, which is the home directory or one '
+            'of the agents\' own directories. Sockets are not kept there; point '
+            'CROSS_AGENT_RUNTIME_DIR somewhere of its own.')
+
+    os.makedirs(path, mode=DIR_MODE, exist_ok=True)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode):
+        raise NotADirectoryError(f'{path} is a link or a file, not a directory of our own')
+    if info.st_uid != os.getuid():
+        raise PermissionError(f'{path} belongs to another account (uid {info.st_uid})')
+    if stat.S_IMODE(info.st_mode) & 0o077:
+        os.chmod(path, DIR_MODE)
+
+
 def secure_open(path: str, mode: str = 'w') -> IO[str]:
     """Open a state file for writing, created owner-only from the first byte.
 
@@ -395,7 +447,8 @@ CHILD_ENV_BASELINE: tuple = (
 # CROSS_AGENT_something, which is no better than forwarding the whole environment. Each of
 # these is a path, a number, a mode or a binary name, and none is a credential.
 CHILD_ENV_BRIDGE: tuple = (
-    'CROSS_AGENT_HOME', 'CROSS_AGENT_DEBUG', 'CROSS_AGENT_DELIVERY_TTL',
+    'CROSS_AGENT_HOME', 'CROSS_AGENT_RUNTIME_DIR', 'CROSS_AGENT_DEBUG',
+    'CROSS_AGENT_DELIVERY_TTL',
     'CROSS_AGENT_CLAUDE_BIN', 'CROSS_AGENT_CODEX_BIN', 'CROSS_AGENT_GROK_BIN',
     'CROSS_AGENT_REAL_CLAUDE', 'CROSS_AGENT_REAL_CODEX', 'CROSS_AGENT_REAL_GROK',
     'CROSS_AGENT_ACTIVE_WINDOW_MIN', 'CROSS_AGENT_MAX_HOPS', 'CROSS_AGENT_TIMEOUT',

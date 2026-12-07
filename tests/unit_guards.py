@@ -21,6 +21,8 @@ import time
 # `/home/u/git/sophos` - a fixture, not a directory - was found in a real registry that way.
 STATE_ROOT = tempfile.mkdtemp(prefix='cross-agent-unit-')
 os.environ['CROSS_AGENT_HOME'] = STATE_ROOT + '/state'
+# panel sockets live outside the state tree; a run must not bind one in the user's own
+os.environ['CROSS_AGENT_RUNTIME_DIR'] = STATE_ROOT + '/run'
 os.environ['CLAUDE_CONFIG_DIR'] = STATE_ROOT + '/claude'
 os.environ['CODEX_HOME'] = STATE_ROOT + '/codex'
 os.environ['GROK_HOME'] = STATE_ROOT + '/grok'
@@ -102,6 +104,7 @@ def test_the_suite_writes_nowhere_near_the_real_bridge() -> None:
         'claude store': (config.CLAUDE_HOME_DIR, STATE_ROOT + '/claude/'),
         'codex store': (config.CODEX_HOME_DIR, STATE_ROOT + '/codex/'),
         'grok store': (config.GROK_HOME_DIR, STATE_ROOT + '/grok/'),
+        'panel socket': (config.RUNTIME_DIR, STATE_ROOT + '/run/'),
     }
     inherited = [name for name in (config.ENV_CONVERSATION_ID, config.ENV_HOP,
                                    config.ENV_SENDER, config.ENV_BUSY,
@@ -6137,9 +6140,10 @@ def test_the_state_tree_is_owner_only() -> None:
 def test_a_panel_registration_is_owner_only() -> None:
     with _throwaway_state_home() as home:
         config.ensure_dirs()
-        shim = panel.PanelShim.__new__(panel.PanelShim)
-        shim.agent = config.AGENT_CLAUDE
-        shim.argv = ['--resume=sid-modes']
+        class RegisteringShim(panel.PanelShim):
+            agent = config.AGENT_CLAUDE
+
+        shim = RegisteringShim([], ['--resume=sid-modes'])
         shim.registry_path = home + 'panels/claude-test.json'
         shim.socket_path = home + 'panels/claude-test.sock'
         panel.REGISTRY_DIR = home + 'panels/'
@@ -8084,6 +8088,960 @@ def test_a_cli_turn_that_ran_quickly_is_not_reported_as_undelivered() -> None:
           accepted.is_failure_reportable_synchronously() is False)
 
 
+# ------------------------- a shim whose socket is unreachable is repaired, not routed around
+#
+# A listener that stays alive while every connect to its pathname is refused used to be
+# invisible: the shim, its agent and its registration all looked fine, the bridge quietly lost
+# the route, and the message was resumed over the CLI - a second writer beside the panel that
+# still held the conversation. These checks use a real shim with a real listener and watchdog,
+# and no agent behind it.
+
+class _LiveShim(panel.PanelShim):
+    """A shim with a listener, a watchdog and a registration, hosting sessions it is told of."""
+
+    agent = config.AGENT_CODEX
+
+    def __init__(self, sessions=('sid-held',)) -> None:
+        super().__init__([], [])
+        self.sessions = list(sessions)
+        self.seen = []
+        self.turn = None
+
+    def status(self):
+        with self.state_lock:
+            sessions = [{'session_id': s, 'thread_id': s} for s in self.sessions]
+        return {'ok': True, 'agent': self.agent, 'pid': os.getpid(), 'sessions': sessions,
+                'threads': sessions, 'last_user_activity': 0.0, 'can_create_session': True}
+
+    def inject(self, text, session_id, timeout, cwd=None, title=None, accept_timeout=None,
+               create_new=False):
+        self.seen.append(text)
+        self.turn = panel.Turn(session_id, False)
+        self.turn.accept()
+        return self.settle(self.turn)
+
+    def reply_of(self, turn):
+        return 'the answer'
+
+
+_PANEL_TIMING = ('LISTENER_CHECK_SECONDS', 'LISTENER_RECHECK_SECONDS', 'LISTENER_PROBE_SECONDS',
+                 'ACCEPT_POLL_SECONDS')
+
+
+@contextlib.contextmanager
+def _live_panel(sessions=('sid-held',), directories=None):
+    """A running `_LiveShim` with everything it writes inside a temporary directory.
+
+    The loops are sped up so that a repair takes a fraction of a second, and the bridge-side
+    waits with them. Short directory names: a unix socket path may not exceed 104 bytes.
+    `directories` replaces the list of places a listener may be bound, as a callable taking the
+    temporary root; by default only the two configured ones, never the user's real temp dir.
+    """
+    from cross_agent_mcp import uihook
+    saved = {name: getattr(panel, name) for name in _PANEL_TIMING}
+    saved_paths = (panel.REGISTRY_DIR, uihook.REGISTRY_DIR, panel.SOCKET_DIR,
+                   config.FALLBACK_RUNTIME_DIR, uihook.REPAIR_GRACE_SECONDS,
+                   uihook.REPAIR_POLL_SECONDS, panel.socket_directories)
+    shim = None
+    with tempfile.TemporaryDirectory(prefix='xa-') as root:
+        panel.REGISTRY_DIR = uihook.REGISTRY_DIR = root + '/panels/'
+        panel.SOCKET_DIR = root + '/run'
+        config.FALLBACK_RUNTIME_DIR = root + '/fallback/'
+        panel.socket_directories = (
+            (lambda: directories(root)) if directories else
+            (lambda: [panel.SOCKET_DIR.rstrip('/'), config.FALLBACK_RUNTIME_DIR.rstrip('/')]))
+        panel.LISTENER_CHECK_SECONDS = 0.1
+        panel.LISTENER_RECHECK_SECONDS = 0.05
+        panel.LISTENER_PROBE_SECONDS = 1.0
+        panel.ACCEPT_POLL_SECONDS = 0.1
+        uihook.REPAIR_GRACE_SECONDS = 10
+        uihook.REPAIR_POLL_SECONDS = 0.05
+        try:
+            shim = _LiveShim(sessions)
+            shim.start_side_channel()
+            yield shim
+        finally:
+            if shim is not None:
+                shim.unregister()
+            for name, value in saved.items():
+                setattr(panel, name, value)
+            (panel.REGISTRY_DIR, uihook.REGISTRY_DIR, panel.SOCKET_DIR,
+             config.FALLBACK_RUNTIME_DIR, uihook.REPAIR_GRACE_SECONDS,
+             uihook.REPAIR_POLL_SECONDS, panel.socket_directories) = saved_paths
+
+
+def _wait_for(condition, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if condition():
+            return True
+        time.sleep(0.02)
+    return condition()
+
+
+def _registration_of(shim) -> dict:
+    with open(shim.registry_path, 'r', encoding='utf-8') as f:
+        record = json.load(f)
+    record['registry_path'] = shim.registry_path
+    return record
+
+
+def _status_ok(shim) -> bool:
+    from cross_agent_mcp import uihook
+    try:
+        return bool(uihook.read_status(_registration_of(shim)).get('ok'))
+    except Exception:
+        return False
+
+
+def _connect_error(path: str):
+    """What a connect to this pathname says, as an errno name - or None if it connected."""
+    import socket
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    probe.settimeout(2)
+    try:
+        probe.connect(path)
+        return None
+    except OSError as e:
+        return errno.errorcode.get(e.errno, str(e))
+    finally:
+        probe.close()
+
+
+def _dead_pid() -> int:
+    """A pid that belonged to a process which has exited."""
+    import subprocess
+    child = subprocess.Popen([sys.executable, '-c', 'pass'])
+    child.wait()
+    return child.pid
+
+
+def _write_registration(directory: str, name: str, **fields) -> str:
+    os.makedirs(directory, exist_ok=True)
+    record = {'agent': 'codex', 'pid': os.getpid(), 'ancestors': [], 'sessions': [],
+              'started_at': time.time(), 'host': panel.NODE_NAME, 'boot': panel.boot_session(),
+              **fields}
+    path = directory + name + '.json'
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(record, f)
+    return path
+
+
+def _break_listener_like_the_report(path: str) -> None:
+    """Unlink the bound pathname, then bind and close a second socket at the same name.
+
+    The original listener stays alive and the path still exists, and a connect is refused:
+    the state the report found on an NFS home directory, with no NFS needed to make it.
+    """
+    import socket
+    os.unlink(path)
+    stale = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stale.bind(path)
+    stale.close()
+
+
+def test_a_shim_socket_is_node_local_owner_only_and_registered_with_its_host() -> None:
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        check('the socket is bound outside the state tree that the registration lives in',
+              record['socket'].startswith(panel.SOCKET_DIR + '/')
+              and not record['socket'].startswith(panel.REGISTRY_DIR), record['socket'])
+        check('in a directory only its owner can enter, and the socket itself is 0600',
+              _mode(panel.SOCKET_DIR) == 0o700 and _mode(record['socket']) == 0o600,
+              f'{oct(_mode(panel.SOCKET_DIR))} {oct(_mode(record["socket"]))}')
+        check('the registration names its host, its boot, its instance and the sessions it holds',
+              record.get('host') == panel.NODE_NAME and record.get('boot') == panel.boot_session()
+              and record.get('instance') == shim.instance_id
+              and record.get('sessions') == ['sid-held'], str(record))
+        check('and the kernel\'s boot id can be read here at all, or the hostname is all there is',
+              panel.boot_session() is None or len(panel.boot_session()) >= 16,
+              str(panel.boot_session()))
+        check('and the registration stays owner-only too', _mode(shim.registry_path) == 0o600)
+        check('the socket answers', _status_ok(shim))
+        check('and a shim that says so is one the bridge will wait for',
+              uihook.is_self_repairing(record))
+
+        shim.unregister()
+        check('a shim that exits takes its registration and its socket with it',
+              not os.path.exists(shim.registry_path) and not os.path.exists(record['socket']))
+        time.sleep(0.5)
+        check('and is not brought back by its own watchdog afterwards',
+              not os.path.exists(shim.registry_path) and not os.path.exists(record['socket'])
+              and shim._listener is None)
+
+
+def test_the_socket_directory_is_chosen_local_and_refused_when_it_is_not_ours() -> None:
+    with _environ(CROSS_AGENT_RUNTIME_DIR='/x/explicit', XDG_RUNTIME_DIR='/run/user/1'):
+        check('an explicit setting wins', config._default_runtime_dir() == '/x/explicit')
+    with _environ(CROSS_AGENT_RUNTIME_DIR=None, XDG_RUNTIME_DIR='/run/user/1'):
+        check('then the login session\'s runtime directory',
+              config._default_runtime_dir() == '/run/user/1/cross-agent',
+              config._default_runtime_dir())
+    with _environ(CROSS_AGENT_RUNTIME_DIR=None, XDG_RUNTIME_DIR=None):
+        check('else a short directory in /tmp named for the user, never a shared name',
+              config._default_runtime_dir() == f'/tmp/cross-agent-{os.getuid()}',
+              config._default_runtime_dir())
+    with _environ(CROSS_AGENT_RUNTIME_DIR=None, XDG_RUNTIME_DIR='relative/path'):
+        check('a relative runtime directory is not trusted',
+              config._default_runtime_dir().startswith('/tmp/'))
+
+    with tempfile.TemporaryDirectory(prefix='xa-') as root:
+        loose = root + '/loose'
+        os.makedirs(loose, mode=0o755)
+        os.chmod(loose, 0o755)
+        config.secure_runtime_dir(loose)
+        check('a directory of ours that is too open is tightened', _mode(loose) == 0o700,
+              oct(_mode(loose)))
+
+        target = root + '/target'
+        os.makedirs(target)
+        os.chmod(target, 0o755)
+        link = root + '/link'
+        os.symlink(target, link)
+        for label, path in (('a symlink', link), ('a file', root + '/file')):
+            if label == 'a file':
+                open(path, 'w').close()
+            try:
+                config.secure_runtime_dir(path)
+                refused = False
+            except OSError:
+                refused = True
+            check(f'{label} is refused rather than followed', refused)
+        check('and the directory a symlink pointed at was not re-moded through it',
+              _mode(target) == 0o755, oct(_mode(target)))
+
+        try:
+            config.secure_runtime_dir(config.CLAUDE_HOME_DIR)
+            protected = False
+        except ValueError:
+            protected = True
+        check('an agent\'s own directory is never turned into one', protected)
+
+
+def test_a_listener_replaced_by_a_dead_socket_is_rebuilt_and_loses_nothing() -> None:
+    """The reported case: the pathname exists, the listener is alive, a connect is refused."""
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        pid, instance, first_listener = os.getpid(), shim.instance_id, shim._listener
+
+        # a turn the bridge has been handed, and not yet collected
+        accepted = uihook.send('hello', record, 'sid-held', 5, accept_timeout=2)
+        check('a message is accepted before the break',
+              accepted.get('pending') is True and accepted.get('accepted') is True
+              and shim.seen == ['hello'], str(accepted))
+
+        _break_listener_like_the_report(record['socket'])
+        check('the state is the reported one: the path exists and a connect is refused',
+              os.path.exists(record['socket'])
+              and _connect_error(record['socket']) in ('ECONNREFUSED',),
+              str(_connect_error(record['socket'])))
+
+        check('the shim repairs it by itself', _wait_for(lambda: _status_ok(shim)))
+        check('with a new listener, in the same process, as the same shim',
+              shim._listener is not first_listener and os.getpid() == pid
+              and shim.instance_id == instance)
+        check('still hosting the conversation it had', shim.status()['sessions'][0]['session_id']
+              == 'sid-held')
+
+        shim.turn.finish()
+        collected = uihook.await_turn(_registration_of(shim), accepted['injectionId'], 5)
+        check('and the turn accepted before the break is collected after it',
+              collected.get('ok') is True and collected.get('reply') == 'the answer',
+              str(collected))
+        check('with the message having reached the agent once, not again', shim.seen == ['hello'])
+
+
+def test_a_missing_socket_pathname_is_rebuilt() -> None:
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        os.unlink(record['socket'])
+        check('with its pathname gone, the shim is unreachable but registered and alive',
+              _connect_error(record['socket']) == 'ENOENT' and os.path.exists(shim.registry_path))
+        check('it comes back by itself', _wait_for(lambda: _status_ok(shim)))
+        check('under the same pathname, owner-only', _registration_of(shim)['socket']
+              == record['socket'] and _mode(record['socket']) == 0o600)
+
+
+def test_a_missing_runtime_directory_is_rebuilt() -> None:
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        shutil.rmtree(panel.SOCKET_DIR)
+        check('with the whole runtime directory gone, nothing answers',
+              _connect_error(record['socket']) == 'ENOENT')
+        check('the shim makes the directory again and listens in it',
+              _wait_for(lambda: _status_ok(shim)))
+        check('as a private directory', _mode(panel.SOCKET_DIR) == 0o700,
+              oct(_mode(panel.SOCKET_DIR)))
+
+
+def test_a_listener_that_failed_inside_the_shim_is_replaced() -> None:
+    """A failed accept used to end the loop, leaving a registered shim with nothing listening."""
+    with _live_panel() as shim:
+        shim._listener.close()
+        check('the accept loop dying with its listener is noticed and repaired',
+              _wait_for(lambda: _status_ok(shim)))
+
+
+def test_a_runtime_directory_that_cannot_be_used_moves_the_socket_and_says_so() -> None:
+    with _live_panel() as shim:
+        original = _registration_of(shim)['socket']
+        shutil.rmtree(panel.SOCKET_DIR)
+        open(panel.SOCKET_DIR, 'w').close()   # a file where the directory has to be
+        check('the shim carries on from the fallback directory',
+              _wait_for(lambda: _status_ok(shim)))
+        moved = _registration_of(shim)['socket']
+        check('and its registration names the new socket, which is what the bridge reads',
+              moved != original and moved.startswith(config.FALLBACK_RUNTIME_DIR.rstrip('/') + '/'),
+              f'{original} -> {moved}')
+        check('in a private directory', _mode(os.path.dirname(moved)) == 0o700)
+
+
+def test_the_registration_follows_the_sessions_and_is_restored_if_it_is_lost() -> None:
+    with _live_panel(('sid-one',)) as shim:
+        check('it starts out listing what the shim hosts',
+              _registration_of(shim)['sessions'] == ['sid-one'])
+        with shim.state_lock:
+            shim.sessions.append('sid-two')
+        check('a conversation opened later is published within a moment',
+              _wait_for(lambda: _registration_of(shim)['sessions'] == ['sid-one', 'sid-two']))
+
+        os.unlink(shim.registry_path)
+        check('a registration removed from under the shim - by an older bridge that took a '
+              'missing socket for a dead panel, say - is written again',
+              _wait_for(lambda: os.path.exists(shim.registry_path)))
+
+
+def test_a_live_shim_without_a_socket_stays_registered_and_a_dead_one_is_cleaned_up() -> None:
+    import socket
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        alive = _write_registration(directory, 'codex-alive', socket=directory + 'gone.sock',
+                                    host=panel.NODE_NAME)
+        stale_socket = directory + 'left-behind.sock'
+        leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        leftover.bind(stale_socket)
+        leftover.close()
+        dead = _write_registration(directory, 'codex-dead', pid=_dead_pid(),
+                                   socket=stale_socket, host=panel.NODE_NAME)
+        not_a_socket = directory + 'precious.txt'
+        open(not_a_socket, 'w').write('keep')
+        dead_pointing_at_file = _write_registration(
+            directory, 'codex-dead-file', pid=_dead_pid(), socket=not_a_socket)
+
+        listed = {s['registry_path'] for s in uihook.list_shims('codex')}
+        check('a live process whose socket is missing is still listed - it is not a closed panel',
+              alive in listed and os.path.exists(alive))
+        check('a registration of a dead process is removed',
+              dead not in listed and not os.path.exists(dead))
+        check('with the socket it left behind', not os.path.exists(stale_socket))
+        check('but a registration cannot make the bridge delete what is not a socket',
+              dead_pointing_at_file not in listed and os.path.exists(not_a_socket))
+
+
+def test_registrations_of_other_machines_are_ignored_and_left_alone() -> None:
+    """A home directory shared between nodes holds every node's registrations."""
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        elsewhere = dict(host='another-node.example', boot='boot-of-another-node',
+                         socket='/nowhere/a.sock', sessions=['sid-held'])
+        foreign_alive_looking = _write_registration(directory, 'codex-foreign-a', **elsewhere)
+        foreign_dead_looking = _write_registration(
+            directory, 'codex-foreign-b', **{**elsewhere, 'pid': _dead_pid()})
+        listed = {s['registry_path'] for s in uihook.list_shims('codex')}
+        check('another node\'s registration is not read as a panel of this one, whichever way '
+              'its pid happens to look here',
+              foreign_alive_looking not in listed and foreign_dead_looking not in listed)
+        check('and is not deleted - the pid that looks dead here may be alive over there',
+              os.path.exists(foreign_alive_looking) and os.path.exists(foreign_dead_looking))
+        check('and another node\'s shim is never named as the holder of a session',
+              uihook.find_unreachable_owner('codex', 'sid-held') is None)
+
+        earlier_boot = _write_registration(
+            directory, 'codex-earlier-boot', boot='boot-before-the-last-reboot',
+            socket='/nowhere/b.sock', sessions=['sid-held'])
+        check('a record left by an earlier boot of this machine is not a live panel either, '
+              'even though its pid may well be in use again',
+              earlier_boot not in {s['registry_path'] for s in uihook.list_shims('codex')}
+              and uihook.find_unreachable_owner('codex', 'sid-held') is None)
+
+        renamed = _write_registration(directory, 'codex-renamed', host='name-from-another-network',
+                                      socket='/nowhere/c.sock')
+        check('but a hostname that changed since the shim started - a laptop on another network - '
+              'does not make this machine\'s own shim foreign',
+              renamed in {s['registry_path'] for s in uihook.list_shims('codex')})
+
+        no_boot_elsewhere = _write_registration(directory, 'codex-hostonly-a', boot=None,
+                                                host='another-node.example',
+                                                socket='/nowhere/d.sock')
+        no_boot_here = _write_registration(directory, 'codex-hostonly-b', boot=None,
+                                           socket='/nowhere/e.sock')
+        legacy = _write_registration(directory, 'codex-legacy', boot=None, host=None,
+                                     socket='/nowhere/f.sock')
+        listed = {s['registry_path'] for s in uihook.list_shims('codex')}
+        check('with no boot id recorded, the hostname decides',
+              no_boot_elsewhere not in listed and no_boot_here in listed)
+        check('and a registration from before either was recorded is read as it always was',
+              legacy in listed)
+
+
+def test_a_reused_pid_is_not_taken_for_an_unreachable_panel() -> None:
+    from cross_agent_mcp import uihook
+    age = panel.process_age_seconds(os.getpid()) or 0
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        # the registration claims to be an hour older than this process, so the process behind
+        # the pid started after the shim that wrote it was gone: the pid was handed on
+        reused = _write_registration(directory, 'codex-reused', host=panel.NODE_NAME,
+                                     socket=directory + 'x.sock', instance='i', sessions=['sid-h'],
+                                     started_at=time.time() - age - 3600)
+        check('a process younger than the registration it supposedly wrote is not that shim',
+              uihook.find_unreachable_owner('codex', 'sid-h') is None)
+        check('and its registration is cleaned up', not os.path.exists(reused))
+
+        same = _write_registration(directory, 'codex-same', host=panel.NODE_NAME,
+                                   socket=directory + 'y.sock', instance='i', sessions=['sid-h'],
+                                   started_at=time.time() - age + 1)
+        owner = uihook.find_unreachable_owner('codex', 'sid-h')
+        check('one that started when the registration says it did is', owner is not None
+              and owner.get('pid') == os.getpid() and os.path.exists(same), str(owner))
+
+        no_start = _write_registration(directory, 'codex-nostart', host=panel.NODE_NAME,
+                                       socket=directory + 'z.sock', instance='i',
+                                       sessions=['sid-n'])
+        with open(no_start, 'r+') as f:
+            record = json.load(f)
+            record.pop('started_at')
+            f.seek(0)
+            f.truncate()
+            json.dump(record, f)
+        check('a registration that cannot be checked is never called stale',
+              uihook.find_unreachable_owner('codex', 'sid-n') is not None)
+
+
+def test_process_age_is_read_from_ps_in_every_format_it_prints() -> None:
+    import subprocess
+    original = panel.subprocess.run
+
+    class Completed:
+        def __init__(self, out, code=0):
+            self.stdout, self.returncode = out, code
+
+    try:
+        for printed, expected in (('05:07\n', 307.0), ('  01:02:03', 3723.0),
+                                  ('1-02:03:04', 93784.0), ('12-00:00:01', 12 * 86400 + 1.0)):
+            panel.subprocess.run = lambda *a, _p=printed, **kw: Completed(_p)
+            check(f'ps printing {printed.strip()!r} is {expected}s',
+                  panel.process_age_seconds(1) == expected, str(panel.process_age_seconds(1)))
+        panel.subprocess.run = lambda *a, **kw: Completed('', 1)
+        check('a process ps does not know has no age', panel.process_age_seconds(1) is None)
+        panel.subprocess.run = lambda *a, **kw: Completed('garbage')
+        check('and neither has output that is not an age', panel.process_age_seconds(1) is None)
+    finally:
+        panel.subprocess.run = original
+
+
+def test_a_session_held_by_an_unreachable_panel_is_not_resumed_over_the_cli() -> None:
+    from cross_agent_mcp import uihook
+    held = {'session_id': 'sid-held', 'cwd': '/w', 'source': 'index'}
+    originals = (uihook.is_enabled, discovery.find_session, discovery.find_active_session,
+                 uihook.REPAIR_GRACE_SECONDS, uihook.REPAIR_POLL_SECONDS,
+                 uihook.process_ancestry)
+    uihook.is_enabled = lambda: True
+    # every panel lookup walks the real process tree with `ps`; nothing here depends on it
+    uihook.process_ancestry = lambda pid, depth=12: [1]
+    discovery.find_session = lambda agent, session_id: {**held, 'session_id': session_id}
+    discovery.find_active_session = lambda *a, **kw: dict(held)
+    age = panel.process_age_seconds(os.getpid()) or 0
+    try:
+        with _live_panel() as shim:
+            shim.unregister()
+            directory = panel.REGISTRY_DIR
+            # the wait for a repair that is never coming, kept short; set here because the
+            # fixture above sets its own
+            uihook.REPAIR_GRACE_SECONDS = 0.3
+
+            def resolve(session_id='sid-held'):
+                try:
+                    return bridge._resolve_target('codex', session_id, 'cwd', '/w', False, [])
+                except bridge.BridgeError as e:
+                    return e
+
+            def registration(name, **fields):
+                return _write_registration(
+                    directory, name, host=panel.NODE_NAME, instance='i',
+                    socket=directory + name + '.sock', started_at=time.time() - age + 1, **fields)
+
+            outcome = resolve()
+            check('with no panel process holding it, the session is resumed over the CLI',
+                  isinstance(outcome, dict) and not outcome.get('ui_shim'), str(outcome))
+
+            holder = registration('codex-holder', sessions=['sid-held'])
+            outcome = resolve()
+            check('a live panel process that holds it but cannot be reached is not bypassed',
+                  isinstance(outcome, bridge.BridgeError), str(outcome))
+            message = str(outcome)
+            check('the sender is told nothing was sent, and why the CLI was not used',
+                  'Nothing was sent' in message and 'active writer' in message
+                  and 'sid-held' in message, message)
+
+            outcome = resolve(None)
+            check('nor is it when nothing named the session and the most recent one was held',
+                  isinstance(outcome, bridge.BridgeError), str(outcome))
+
+            outcome = resolve('sid-someone-else')
+            check('a session that panel does not hold is unaffected',
+                  isinstance(outcome, dict) and not outcome.get('ui_shim'), str(outcome))
+
+            os.unlink(holder)
+            registration('codex-old', sessions=[])
+            outcome = resolve()
+            check('a panel process that does not list its sessions - one from before it did - '
+                  'blocks nothing, since nothing is known about what it holds',
+                  isinstance(outcome, dict), str(outcome))
+
+            os.unlink(directory + 'codex-old.json')
+            _write_registration(directory, 'codex-gone', host=panel.NODE_NAME, instance='i',
+                                pid=_dead_pid(), socket=directory + 'gone.sock',
+                                sessions=['sid-held'])
+            outcome = resolve()
+            check('and a panel process that has exited holds nothing at all',
+                  isinstance(outcome, dict) and not outcome.get('ui_shim'), str(outcome))
+
+            uihook.is_enabled = lambda: False
+            registration('codex-holder2', sessions=['sid-held'])
+            outcome = resolve()
+            check('with the panel hook switched off the CLI is what was asked for',
+                  isinstance(outcome, dict), str(outcome))
+    finally:
+        (uihook.is_enabled, discovery.find_session, discovery.find_active_session,
+         uihook.REPAIR_GRACE_SECONDS, uihook.REPAIR_POLL_SECONDS,
+         uihook.process_ancestry) = originals
+
+
+def test_a_message_sent_while_the_listener_is_down_waits_for_it_and_arrives_once() -> None:
+    from cross_agent_mcp import uihook
+    originals = (uihook.is_enabled, discovery.find_session)
+    uihook.is_enabled = lambda: True
+    discovery.find_session = lambda agent, session_id: {'session_id': 'sid-held', 'cwd': '/w'}
+    try:
+        with _live_panel() as shim:
+            record = _registration_of(shim)
+            _break_listener_like_the_report(record['socket'])
+            target = bridge._resolve_target('codex', 'sid-held', 'cwd', '/w', False, [])
+            check('resolving the session waits for the repair and finds the panel again',
+                  bool((target or {}).get('ui_shim')) and target.get('source') == 'ide-panel',
+                  str(target))
+
+            _break_listener_like_the_report(_registration_of(shim)['socket'])
+            sent = uihook.send('second', record, 'sid-held', 5, accept_timeout=2)
+            check('and a send that finds it down rides the rebuild out',
+                  sent.get('accepted') is True and sent.get('pending') is True, str(sent))
+            check('the message reached the agent exactly once', shim.seen == ['second'],
+                  str(shim.seen))
+    finally:
+        uihook.is_enabled, discovery.find_session = originals
+
+
+def test_a_panel_that_cannot_repair_itself_is_not_waited_for() -> None:
+    from cross_agent_mcp import uihook
+    saved = (uihook.REPAIR_GRACE_SECONDS, uihook.REPAIR_POLL_SECONDS)
+    uihook.REPAIR_GRACE_SECONDS, uihook.REPAIR_POLL_SECONDS = 5, 0.05
+    try:
+        with tempfile.TemporaryDirectory(prefix='xa-') as root:
+            gone = root + '/none.sock'
+            legacy = {'agent': 'codex', 'pid': os.getpid(), 'socket': gone}
+            began = time.monotonic()
+            answer = uihook.send('x', legacy, 'sid', 5)
+            check('a shim from before self-repair is refused at once, as it always was',
+                  time.monotonic() - began < 1.0 and answer.get('accepted') is False
+                  and 'panel shim unreachable' in str(answer.get('error')), str(answer))
+
+            exited = {**legacy, 'pid': _dead_pid(), 'instance': 'i'}
+            began = time.monotonic()
+            answer = uihook.send('x', exited, 'sid', 5)
+            check('one whose process has exited is not waited for either',
+                  time.monotonic() - began < 1.0 and answer.get('accepted') is False, str(answer))
+
+            began = time.monotonic()
+            answer = uihook.await_turn(exited, 'inj', 5)
+            check('and a collection from it fails promptly, marked as a transport failure',
+                  time.monotonic() - began < 1.0 and answer.get('is_transport_error') is True,
+                  str(answer))
+    finally:
+        uihook.REPAIR_GRACE_SECONDS, uihook.REPAIR_POLL_SECONDS = saved
+
+
+def test_an_unreachable_panel_is_reported_rather_than_silently_skipped() -> None:
+    from cross_agent_mcp import uihook
+    originals = (uihook.is_enabled,)
+    uihook.is_enabled = lambda: True
+    age = panel.process_age_seconds(os.getpid()) or 0
+    try:
+        with _live_panel() as shim:
+            check('a healthy panel is not listed as unreachable',
+                  uihook.unreachable_shims('codex') == [])
+            shim.unregister()
+            directory = panel.REGISTRY_DIR
+            _write_registration(directory, 'codex-silent', host=panel.NODE_NAME, instance='i',
+                                socket=directory + 'silent.sock', sessions=['sid-held'],
+                                started_at=time.time() - age + 1)
+            found = uihook.unreachable_shims('codex')
+            check('a panel whose socket is gone is reported, with the reason',
+                  len(found) == 1 and found[0].get('pid') == os.getpid()
+                  and 'unreachable_error' in found[0] and found[0].get('sessions') == ['sid-held'],
+                  str(found))
+            state = bridge.panel_state('codex', 'sid-held')
+            check('and the bridge says the session is open in it, not that it is closed',
+                  state.get('is_panel_unreachable') is True
+                  and state.get('is_open_in_a_panel') is True, str(state))
+            check('while a session no panel holds is still reported as not open anywhere',
+                  bridge.panel_state('codex', 'sid-nobody').get('is_open_in_a_panel') is False)
+    finally:
+        (uihook.is_enabled,) = originals
+
+
+# ---------------------------------------------- what the adversarial review of the change found
+
+def test_a_registration_is_named_for_its_node_so_two_nodes_never_share_a_file() -> None:
+    """Registrations share a directory and are named by pid; two nodes can both have pid 4242."""
+    saved = panel.boot_session
+    with _live_panel() as shim:
+        check('the file name carries the node, not only the pid',
+              f'-{panel.node_tag()}-{os.getpid()}.json' in shim.registry_path, shim.registry_path)
+        here = panel.node_tag()
+        panel.boot_session = lambda: 'a-boot-id-of-another-node'
+        try:
+            elsewhere = panel.node_tag()
+        finally:
+            panel.boot_session = saved
+        check('and another kernel gets another name', here != elsewhere and len(here) == 8)
+        check('whatever the hostname, which only decides where there is no boot id',
+              panel.node_tag() == here)
+
+
+def test_a_shim_that_cannot_bind_anywhere_is_still_registered_with_its_sessions() -> None:
+    """No listener is not no panel: the process is alive and holds its conversations."""
+    from cross_agent_mcp import uihook
+    usable = []
+    # built by hand: the fixture would start the shim before the directories could be spoiled
+    with tempfile.TemporaryDirectory(prefix='xa-') as root:
+        open(root + '/blocked', 'w').close()                  # a file where a directory must be
+        saved = (panel.REGISTRY_DIR, uihook.REGISTRY_DIR, panel.socket_directories,
+                 panel.LISTENER_CHECK_SECONDS, panel.LISTENER_RECHECK_SECONDS,
+                 panel.ACCEPT_POLL_SECONDS, panel.LISTENER_PROBE_SECONDS)
+        panel.REGISTRY_DIR = uihook.REGISTRY_DIR = root + '/panels/'
+        panel.socket_directories = lambda: usable or [root + '/blocked/inside']
+        panel.LISTENER_CHECK_SECONDS, panel.LISTENER_RECHECK_SECONDS = 0.1, 0.05
+        panel.ACCEPT_POLL_SECONDS, panel.LISTENER_PROBE_SECONDS = 0.1, 1.0
+        shim = _LiveShim(('sid-held',))
+        try:
+            shim.start_side_channel()
+            check('with nowhere to bind, the shim is registered all the same',
+                  os.path.exists(shim.registry_path)
+                  and _registration_of(shim)['sessions'] == ['sid-held'])
+            check('with no listener, so it cannot be reached', shim._listener is None
+                  and not _status_ok(shim))
+            check('which is the state in which the bridge must not resume its sessions',
+                  [s['pid'] for s in uihook.registered_holders('codex', 'sid-held')]
+                  == [os.getpid()])
+            with shim.state_lock:
+                shim.sessions.append('sid-two')
+            check('and it keeps publishing what it holds while it cannot listen',
+                  _wait_for(lambda: _registration_of(shim)['sessions'] == ['sid-held', 'sid-two']))
+
+            usable.append(root + '/run')
+            check('as soon as a directory can be used, it listens and says where',
+                  _wait_for(lambda: _status_ok(shim)))
+            check('in the registration the bridge reads',
+                  _registration_of(shim)['socket'] == root + '/run/' + os.path.basename(
+                      shim.socket_path))
+        finally:
+            shim.unregister()
+            (panel.REGISTRY_DIR, uihook.REGISTRY_DIR, panel.socket_directories,
+             panel.LISTENER_CHECK_SECONDS, panel.LISTENER_RECHECK_SECONDS,
+             panel.ACCEPT_POLL_SECONDS, panel.LISTENER_PROBE_SECONDS) = saved
+
+
+def test_the_places_a_listener_may_be_bound_end_with_ones_that_cannot_be_taken_over() -> None:
+    saved = (panel.SOCKET_DIR, config.FALLBACK_RUNTIME_DIR, panel.REGISTRY_DIR,
+             tempfile.gettempdir)
+    panel.SOCKET_DIR, config.FALLBACK_RUNTIME_DIR = '/a/configured/', '/tmp/cross-agent-7/'
+    panel.REGISTRY_DIR = '/state/panels/'
+    tempfile.gettempdir = lambda: '/private/var/T'
+    try:
+        check('the configured directory, the predictable one, the user\'s own temp dir, and '
+              'finally where the sockets lived before',
+              panel.socket_directories() == [
+                  '/a/configured', '/tmp/cross-agent-7',
+                  f'/private/var/T/cross-agent-{os.getuid()}', '/state/panels'],
+              str(panel.socket_directories()))
+        panel.SOCKET_DIR = '/tmp/cross-agent-7'
+        check('a directory named twice is tried once',
+              panel.socket_directories().count('/tmp/cross-agent-7') == 1)
+    finally:
+        (panel.SOCKET_DIR, config.FALLBACK_RUNTIME_DIR, panel.REGISTRY_DIR,
+         tempfile.gettempdir) = saved
+
+
+def test_one_failed_thread_start_does_not_end_the_accept_loop() -> None:
+    """A process limit can refuse a thread; that used to end the loop and nothing accepted again."""
+    real_thread = threading.Thread
+
+    class Flaky(real_thread):
+        failures_left = 1
+
+        def start(self):
+            target = getattr(self, '_target', None)
+            if getattr(target, '__name__', '') == '_serve_client' and Flaky.failures_left:
+                Flaky.failures_left -= 1
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    with _live_panel() as shim:
+        threading.Thread = Flaky
+        try:
+            check('the connection that could not be given a thread gets no answer',
+                  not _status_ok(shim))
+            check('and the next one is served - the loop did not end with the failure',
+                  _wait_for(lambda: _status_ok(shim), 5))
+            check('by the same listener, with nothing rebuilt',
+                  shim._acceptor is not None and shim._acceptor.is_alive())
+        finally:
+            threading.Thread = real_thread
+
+
+def test_a_dead_accept_thread_is_started_again_by_the_watchdog() -> None:
+    with _live_panel() as shim:
+        shim._is_stopped = True            # the loop ends at its next pass
+        shim._acceptor.join(timeout=5)
+        shim._is_stopped = False
+        check('the accept thread is gone', not shim._acceptor.is_alive())
+        check('and the watchdog brings it back, so the shim answers again',
+              _wait_for(lambda: _status_ok(shim)))
+
+
+def test_a_busy_shim_answers_every_bridge_that_connects_at_once() -> None:
+    """A backlog of four turned the fifth simultaneous connect into ECONNREFUSED on macOS."""
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        answers, lock = [], threading.Lock()
+
+        def ask():
+            result = uihook.read_status(record)
+            with lock:
+                answers.append(result.get('ok'))
+
+        workers = [threading.Thread(target=ask) for _ in range(48)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=20)
+        check('forty-eight simultaneous connects are all answered',
+              answers.count(True) == 48, f'{answers.count(True)} of {len(answers)}')
+        check('and none of that looked like a broken listener to the watchdog',
+              shim._last_repair_failure is None)
+
+
+def test_a_clock_step_does_not_make_a_live_shim_a_stranger() -> None:
+    from cross_agent_mcp import uihook
+    saved = uihook.process_start_marker
+    now = time.time()
+    try:
+        uihook.process_start_marker = lambda pid: 'boot:777'
+        wild = {'pid': os.getpid(), 'process': 'boot:777', 'started_at': now - 86400 * 400}
+        check('where the kernel keeps a start time, the same one is the same process, '
+              'however far the wall clock has moved since',
+              uihook._is_original_process(wild) is True)
+        check('and a different one is not, however well the clocks agree',
+              uihook._is_original_process({**wild, 'process': 'boot:123',
+                                           'started_at': now}) is False)
+        uihook.process_start_marker = lambda pid: None
+        age = panel.process_age_seconds(os.getpid()) or 0
+        check('with no marker on this side, the wall clocks decide, as before: a registration '
+              'older than the process behind its pid is not that process\'s',
+              uihook._is_original_process({'pid': os.getpid(), 'process': 'boot:777',
+                                           'started_at': now - age - 86400}) is False)
+        check('and one that agrees with it is',
+              uihook._is_original_process({'pid': os.getpid(), 'process': 'boot:777',
+                                           'started_at': now - age + 1}) in (True, None))
+    finally:
+        uihook.process_start_marker = saved
+    mine = panel.process_start_marker(os.getpid())
+    check('a marker, where /proc has one, names this process and no other',
+          mine is None or (mine == panel.process_start_marker(os.getpid())
+                           and mine != panel.process_start_marker(os.getppid())), str(mine))
+
+
+def test_a_linux_process_start_time_is_read_whatever_the_command_is_called() -> None:
+    line = ('1234 (node) S 1 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 12345678 '
+            '123 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0')
+    check('field 22 is the start time', panel.start_time_from_stat(line) == '987654')
+    tricky = line.replace('(node)', '(my (odd) prog name)')
+    check('a command name with spaces and parentheses does not shift the fields',
+          panel.start_time_from_stat(tricky) == '987654')
+    check('a line too short to hold it yields nothing, not a wrong answer',
+          panel.start_time_from_stat('1234 (x) S 1 2') is None
+          and panel.start_time_from_stat('') is None)
+
+
+def test_containers_on_one_kernel_are_not_each_others_processes() -> None:
+    from cross_agent_mcp import uihook
+    saved = uihook.boot_session
+    uihook.boot_session = lambda: 'one-kernel/pid:[4026531836]'
+    try:
+        check('a record from this kernel and this process table is ours',
+              uihook._is_this_node({'boot': 'one-kernel/pid:[4026531836]', 'host': 'pod-a'}))
+        check('one from a container sharing the kernel but not the process table is not, so '
+              'its pid is never read as a process of ours nor its record deleted',
+              not uihook._is_this_node({'boot': 'one-kernel/pid:[4026532000]', 'host': 'pod-b'}))
+        check('and one from another kernel entirely is not either',
+              not uihook._is_this_node({'boot': 'another-kernel/pid:[4026531836]'}))
+    finally:
+        uihook.boot_session = saved
+    ns = os.path.exists('/proc/self/ns/pid')
+    check('on Linux the identity carries the PID namespace', not ns or '/pid:[' in str(
+        panel.boot_session()), str(panel.boot_session()))
+
+
+def test_a_listener_in_a_registration_is_never_a_relative_path() -> None:
+    with _environ(CROSS_AGENT_RUNTIME_DIR='some/relative/run'):
+        chosen = config._default_runtime_dir()
+        check('a relative runtime directory is made absolute, since every bridge reads the path',
+              os.path.isabs(chosen) and chosen.endswith('/some/relative/run'), chosen)
+
+
+def test_a_registration_from_before_the_node_was_recorded_loses_only_its_record() -> None:
+    import socket
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        left = directory + 'old-style.sock'
+        leftover = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        leftover.bind(left)
+        leftover.close()
+        legacy = _write_registration(directory, 'codex-oldstyle', pid=_dead_pid(), boot=None,
+                                     host=None, socket=left)
+        uihook.list_shims('codex')
+        check('its record goes, as it always did, with a process that is gone', not os.path.exists(legacy))
+        check('but the socket it names may be in use by a shim of another machine that shares '
+              'this home directory, and is left', os.path.exists(left))
+
+
+def test_a_holder_that_answers_with_an_error_still_holds_the_session() -> None:
+    import socket
+    from cross_agent_mcp import uihook
+    age = panel.process_age_seconds(os.getpid()) or 0
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        path = directory + 'errs.sock'
+        os.makedirs(directory, exist_ok=True)
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(path)
+        server.listen(4)
+
+        def serve():
+            while True:
+                try:
+                    connection, _ = server.accept()
+                except OSError:
+                    return
+                connection.recv(4096)
+                connection.sendall(b'{"ok": false, "error": "status exploded"}\n')
+                connection.close()
+
+        threading.Thread(target=serve, daemon=True).start()
+        try:
+            _write_registration(directory, 'codex-erring', instance='i', socket=path,
+                                sessions=['sid-erring'], started_at=time.time() - age + 1,
+                                process=None)
+            owner = uihook.find_unreachable_owner('codex', 'sid-erring')
+            check('a live panel whose status call fails is no more usable than one that does not '
+                  'answer, and its session is not resumed beside it',
+                  owner is not None and 'status exploded' in str(owner.get('unreachable_error')),
+                  str(owner))
+        finally:
+            server.close()
+
+
+def test_a_retry_does_not_follow_a_pid_that_was_handed_to_another_process() -> None:
+    from cross_agent_mcp import uihook
+    with tempfile.TemporaryDirectory(prefix='xa-') as root:
+        path = root + '/rec.json'
+        shim = {'pid': 4242, 'instance': 'the-first', 'socket': '/old.sock', 'registry_path': path}
+        with open(path, 'w') as f:
+            json.dump({'pid': 4242, 'instance': 'the-first', 'socket': '/moved.sock'}, f)
+        check('the same process that has moved its socket is followed',
+              uihook._reread_socket(shim)['socket'] == '/moved.sock')
+        with open(path, 'w') as f:
+            json.dump({'pid': 4242, 'instance': 'someone-else', 'socket': '/theirs.sock'}, f)
+        check('a different process with the same pid is not',
+              uihook._reread_socket(shim)['socket'] == '/old.sock')
+
+
+def test_the_receipt_never_waits_for_a_panel_to_be_repaired() -> None:
+    from cross_agent_mcp import uihook
+    originals = (uihook.is_enabled, uihook.process_ancestry)
+    uihook.is_enabled = lambda: True
+    uihook.process_ancestry = lambda pid, depth=12: [1]
+    age = panel.process_age_seconds(os.getpid()) or 0
+    try:
+        with _live_panel() as shim:
+            shim.unregister()
+            _write_registration(panel.REGISTRY_DIR, 'codex-sender', instance='i',
+                                socket=panel.REGISTRY_DIR + 's.sock', sessions=['sid-sender'],
+                                started_at=time.time() - age + 1, process=None)
+            uihook.REPAIR_GRACE_SECONDS = 5
+            began = time.monotonic()
+            none_yet = bridge._return_shim('codex', 'sid-sender', 'req_x', 'the answer', wait=False)
+            check('the receipt asks what is true now and is answered at once',
+                  none_yet is None and time.monotonic() - began < 1.0,
+                  f'{time.monotonic() - began:.1f}s')
+            uihook.REPAIR_GRACE_SECONDS = 0.3
+            began = time.monotonic()
+            later = bridge._return_shim('codex', 'sid-sender', 'req_x', 'the answer')
+            check('an answer on its way back does wait, then gives up without resuming anything',
+                  later is None and 0.25 < time.monotonic() - began < 3.0,
+                  f'{time.monotonic() - began:.1f}s')
+    finally:
+        uihook.is_enabled, uihook.process_ancestry = originals
+
+
+def test_a_session_chosen_by_discovery_is_not_delivered_into_another_window() -> None:
+    """Nothing the caller said chose it, so it stays in this window - as every unaddressed pick does."""
+    from cross_agent_mcp import uihook
+    held = {'session_id': 'sid-held', 'cwd': '/w', 'source': 'index'}
+    originals = (uihook.is_enabled, discovery.find_session, discovery.find_active_session)
+    uihook.is_enabled = lambda: True
+    discovery.find_session = lambda agent, session_id: {**held, 'session_id': session_id}
+    discovery.find_active_session = lambda *a, **kw: dict(held)
+    try:
+        with _live_panel() as shim:
+            # a window of its own: no ancestor shared with this process
+            record = _registration_of(shim)
+            record['ancestors'] = []
+            with open(shim.registry_path, 'w', encoding='utf-8') as f:
+                json.dump(record, f)
+            target = bridge._resolve_target('codex', None, 'cwd', '/w', False, [])
+            check('a reachable panel in another window is left to the resume, as it always was',
+                  not (target or {}).get('ui_shim') and target.get('selected_by') == 'discovery',
+                  str(target))
+            named = bridge._resolve_target('codex', 'sid-held', 'cwd', '/w', False, [])
+            check('while naming the session reaches it there, as the README says',
+                  (named or {}).get('source') == 'ide-panel-other-window', str(named))
+    finally:
+        uihook.is_enabled, discovery.find_session, discovery.find_active_session = originals
+
+
 def run_all() -> None:
     test_the_codex_launcher_uses_extension_discovery()
     test_the_suite_writes_nowhere_near_the_real_bridge()
@@ -8280,6 +9238,37 @@ def run_all() -> None:
     test_a_grok_panel_says_when_a_turn_is_waiting_for_a_click()
     test_grok_is_treated_as_a_panel_of_one_conversation()
     test_a_cli_turn_that_ran_quickly_is_not_reported_as_undelivered()
+    test_a_shim_socket_is_node_local_owner_only_and_registered_with_its_host()
+    test_the_socket_directory_is_chosen_local_and_refused_when_it_is_not_ours()
+    test_a_listener_replaced_by_a_dead_socket_is_rebuilt_and_loses_nothing()
+    test_a_missing_socket_pathname_is_rebuilt()
+    test_a_missing_runtime_directory_is_rebuilt()
+    test_a_listener_that_failed_inside_the_shim_is_replaced()
+    test_a_runtime_directory_that_cannot_be_used_moves_the_socket_and_says_so()
+    test_the_registration_follows_the_sessions_and_is_restored_if_it_is_lost()
+    test_a_live_shim_without_a_socket_stays_registered_and_a_dead_one_is_cleaned_up()
+    test_registrations_of_other_machines_are_ignored_and_left_alone()
+    test_a_reused_pid_is_not_taken_for_an_unreachable_panel()
+    test_process_age_is_read_from_ps_in_every_format_it_prints()
+    test_a_session_held_by_an_unreachable_panel_is_not_resumed_over_the_cli()
+    test_a_message_sent_while_the_listener_is_down_waits_for_it_and_arrives_once()
+    test_a_panel_that_cannot_repair_itself_is_not_waited_for()
+    test_an_unreachable_panel_is_reported_rather_than_silently_skipped()
+    test_a_registration_is_named_for_its_node_so_two_nodes_never_share_a_file()
+    test_a_shim_that_cannot_bind_anywhere_is_still_registered_with_its_sessions()
+    test_the_places_a_listener_may_be_bound_end_with_ones_that_cannot_be_taken_over()
+    test_one_failed_thread_start_does_not_end_the_accept_loop()
+    test_a_dead_accept_thread_is_started_again_by_the_watchdog()
+    test_a_busy_shim_answers_every_bridge_that_connects_at_once()
+    test_a_clock_step_does_not_make_a_live_shim_a_stranger()
+    test_a_linux_process_start_time_is_read_whatever_the_command_is_called()
+    test_containers_on_one_kernel_are_not_each_others_processes()
+    test_a_listener_in_a_registration_is_never_a_relative_path()
+    test_a_registration_from_before_the_node_was_recorded_loses_only_its_record()
+    test_a_holder_that_answers_with_an_error_still_holds_the_session()
+    test_a_retry_does_not_follow_a_pid_that_was_handed_to_another_process()
+    test_the_receipt_never_waits_for_a_panel_to_be_repaired()
+    test_a_session_chosen_by_discovery_is_not_delivered_into_another_window()
 
 if __name__ == '__main__':
     # The delivery directory used to be redirected here on its own, because finished jobs left

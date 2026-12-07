@@ -1272,8 +1272,55 @@ def _panel_session(target_agent: str, wanted_id: Optional[str],
     }
 
 
+def _hold_for_unreachable_panel(target_agent: str, session_id: str,
+                                exclude_ids: List[str]) -> Optional[Dict[str, Any]]:
+    """The panel for a session whose panel process is alive but cannot be reached - or a refusal.
+
+    A panel the bridge cannot reach is not a panel that closed. The process behind it is alive
+    and has the conversation open, so resuming the session over the CLI starts a second writer
+    which the first rejects ("thread already has an active writer") - a bridge that had lost
+    one socket ended up competing with the very editor it serves. A shim whose listener broke
+    rebuilds it within seconds, so it is waited for, and the message then goes through the
+    panel as it always would have.
+
+    None means no live panel process holds the session: the CLI is free to resume it, as before.
+    Raises when one does and stays unreachable, with nothing sent.
+    """
+    # a read of the registry and nothing more, which is all that most sessions ever cost here
+    if not uihook.is_enabled() or not uihook.registered_holders(target_agent, session_id):
+        return None
+
+    logger.info(f'_hold_for_unreachable_panel [looking]: {target_agent} session {session_id} is '
+                'listed by a live panel process that the lookup above could not reach')
+    waits_until = time.monotonic() + uihook.REPAIR_GRACE_SECONDS
+    while True:
+        panel = _panel_session(target_agent, session_id, exclude_ids)
+        if panel:
+            logger.info(f'_hold_for_unreachable_panel [found]: {target_agent} session '
+                        f'{session_id} is reachable')
+            return panel
+        owner = uihook.find_unreachable_owner(target_agent, session_id)
+        if owner is None:
+            # Not unreachable any more: the panel answered between the two looks, or it exited.
+            # One more look tells which - taking "no owner" for "no panel" here is how a panel
+            # that had just been repaired was resumed over the CLI.
+            return _panel_session(target_agent, session_id, exclude_ids)
+        if time.monotonic() >= waits_until:
+            break
+        time.sleep(uihook.REPAIR_POLL_SECONDS)
+
+    raise BridgeError(
+        f'{AGENT_LABEL.get(target_agent, target_agent)} session {session_id} is open in an '
+        f'editor panel that the bridge cannot reach right now (panel process pid '
+        f'{owner.get("pid")}: {owner.get("unreachable_error")}). Nothing was sent. The session '
+        'was not resumed over the CLI either: that panel process is still alive and holds it, '
+        'so a second writer would be rejected ("thread already has an active writer"). The '
+        f'panel rebuilds its socket on its own and did not within {uihook.REPAIR_GRACE_SECONDS}s; '
+        'try again shortly, and reload the editor window if it keeps failing.')
+
+
 def _return_shim(agent: str, session_id: str, delivery_id: str,
-                 what: str) -> Optional[Dict[str, Any]]:
+                 what: str, wait: bool = True) -> Optional[Dict[str, Any]]:
     """The panel to deliver return traffic into, or None - and None means *do not deliver*.
 
     A reply and a failure notice are not messages anyone addressed: they are the bridge coming
@@ -1291,6 +1338,9 @@ def _return_shim(agent: str, session_id: str, delivery_id: str,
     # resolved fresh: the sender's panel may have opened, closed or moved during the turn
     with contextlib.suppress(Exception):
         panel = _panel_session(agent, session_id, [])
+        if panel is None and wait:
+            # a sender whose panel is mid-repair is still there; the answer waits for it
+            panel = _hold_for_unreachable_panel(agent, session_id, [])
     shim = (panel or {}).get('ui_shim')
     if shim is not None and not uihook.is_return_available(shim, session_id):
         shim = None
@@ -1403,6 +1453,12 @@ def _resolve_target(target_agent: str, session_id: Optional[str], scope: str, cw
         if panel:
             return chosen(panel, how)
 
+        # A panel process that is alive but unreachable still holds the session. It is not a
+        # closed panel, and the CLI resume below would be a second writer beside it.
+        panel = _hold_for_unreachable_panel(target_agent, wanted_id, exclude_ids)
+        if panel:
+            return chosen(panel, how)
+
         if target_agent == config.AGENT_COPILOT:
             raise BridgeError(f'Copilot session {requested or wanted_id!r} has no reachable '
                               'VS Code Agent Host local endpoint. Nothing was sent; '
@@ -1428,7 +1484,17 @@ def _resolve_target(target_agent: str, session_id: Optional[str], scope: str, cw
     #    its context - always better than starting over
     active = discovery.find_active_session(target_agent, scope, cwd, exclude_ids)
     if active:
-        return chosen(active, SELECTED_DISCOVERY)
+        # the most recently used session on disk may well be the one a panel holds open while
+        # its socket is down: the panel was not seen above only because it could not answer
+        held_id = active.get('session_id')
+        panel = (_hold_for_unreachable_panel(target_agent, str(held_id), exclude_ids)
+                 if held_id else None)
+        # Nothing the caller said chose this session, so it stays inside this window like every
+        # other unaddressed pick. A reachable panel in another window is what it always was here -
+        # left to the resume below - and only a panel that was waited for is delivered to.
+        if panel and panel.get('source') == 'ide-panel-other-window':
+            panel = None
+        return chosen(panel or active, SELECTED_DISCOVERY)
 
     # 4. nothing to resume anywhere
     return chosen(_new_panel_conversation(target_agent), SELECTED_CREATED)
@@ -1836,8 +1902,17 @@ def panel_state(agent: str, session_id: str) -> Dict[str, Any]:
         return {'note': 'panel integration is off'}
     try:
         live = uihook.find_live_session(agent, session_id)
+        owner = None if live else uihook.find_unreachable_owner(agent, session_id)
     except Exception as e:
         return {'error': f'{type(e).__name__}: {e}'}
+    if owner:
+        return {'is_open_in_a_panel': True,
+                'is_panel_unreachable': True,
+                'shim_pid': owner.get('pid'),
+                'note': 'open in a panel whose bridge socket cannot be reached right now '
+                        f'({owner.get("unreachable_error")}); the panel process is alive and '
+                        'rebuilds the socket on its own. Only the transcript speaks for it '
+                        'until it does.'}
     if not live:
         return {'is_open_in_a_panel': False,
                 'note': 'not open in any panel this bridge can see; only the transcript speaks '
@@ -2247,7 +2322,7 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     # This is what is true now, not a promise about then - the route is resolved again when
     # the answer exists, and a panel can open or close in between.
     has_return_panel_now = bool(self_session_id) and _return_shim(
-        sender_agent, self_session_id, delivery_id, 'the answer') is not None
+        sender_agent, self_session_id, delivery_id, 'the answer', wait=False) is not None
     if self_session_id and not has_return_panel_now:
         warnings.append(
             'This session is not open in a panel the bridge can write to. Unless one is open '

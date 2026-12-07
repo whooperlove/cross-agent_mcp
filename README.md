@@ -524,9 +524,11 @@ Shared rules:
   `~/.grok/bin/grok`) — can be overridden with `CROSS_AGENT_REAL_CODEX` /
   `CROSS_AGENT_REAL_CLAUDE` / `CROSS_AGENT_REAL_GROK`
 - On any failure, it execs the real binary as-is (fail-open)
-- The shim records its own pid ancestor list in `~/.cross-agent/panels/<agent>-<pid>.json`.
+- The shim records its own pid ancestor list in `~/.cross-agent/panels/<agent>-<node>-<pid>.json`.
   The bridge picks the **shim that shares an ancestor with itself**, so even with multiple
-  windows open it targets exactly "this IDE instance"
+  windows open it targets exactly "this IDE instance". The same record names the kernel the
+  shim runs on, the sessions it hosts and where its socket is — see
+  [When a panel's socket stops answering](#when-a-panels-socket-stops-answering)
 - The Claude shim waits for the current turn to finish before injecting, if the user is mid-conversation
 - The Grok shim does the same per session, and keeps count of the human's prompts still unanswered: Grok
   queues a prompt typed ahead, so the session is busy until the last one is answered, not the first
@@ -710,6 +712,72 @@ Each client runs its own server, so set it in **every** registration — the Cla
 the Codex one — for it to guard sends made from both sides. Anything not open in a panel is
 unreachable while it is on: open the conversation in its panel first, or leave the setting off
 for that run. `CROSS_AGENT_UI_HOOK=off` together with it refuses every send.
+
+#### When a panel's socket stops answering
+
+A shim talks to the bridge over a unix socket, and a unix socket is an endpoint of **one
+kernel**. So the socket is kept on storage local to the machine, not in `~/.cross-agent` — which
+an installation may keep on a network filesystem shared by several nodes (an HPC login node with
+an NFS home directory, say). Only the *registration* stays in the shared state tree: `~/.cross-agent/panels/<agent>-<node>-<pid>.json`
+(the node is a short tag of the kernel it runs on, so two nodes' pids never share a file), saying which shim,
+which kernel, which sessions and where the socket is.
+
+| | |
+|---|---|
+| Socket directory | `CROSS_AGENT_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/cross-agent`, else `/tmp/cross-agent-<uid>` |
+| Permissions | the directory is `0700` and must be a real directory of your own — a symlink, a file or someone else's directory is refused, never `chmod`-ed — and the socket is `0600` |
+| Fallback | if the directory cannot be used, the shim tries `/tmp/cross-agent-<uid>`, then a directory in your own temp dir, and last `~/.cross-agent/panels` (where sockets used to live), and rewrites its registration to say where it listens. A shim that cannot bind anywhere is still registered with the sessions it holds, so it is never mistaken for a closed panel |
+
+**The shim repairs its own listener.** A listener once stayed alive — blocked in `accept()`, its
+pathname still present — while every connect to that pathname was refused. The shim, its agent
+and its registration all looked healthy and the bridge silently lost the route. Neither the
+file nor the pid says whether the transport works, so every few seconds a shim connects to its
+*own* socket path and expects its own instance id back. If it does not get it, it rebuilds
+**only the listener** — same path, a recreated directory, or the fallback directory. The
+agent, its conversations and every turn already accepted are untouched, so a bridge that comes
+back finds them where it left them; no window reload is needed. Repairs are logged in
+`~/.cross-agent/logs/shim-<agent>.log`.
+
+**An unreachable panel is not a closed panel.** Before, a shim whose socket did not answer was
+skipped, and its session fell through to a headless resume — a second writer, which the panel
+that still held the thread rejected with `thread already has an active writer`. Now:
+
+- A registration is dropped only when its **process is gone**. A live process with no socket
+  stays registered, and `bridge_status` lists it under
+  `ide_panels.<agent>.unreachable_panels` with the sessions it holds and the error.
+- A message for a session such a panel holds **waits for the repair** (up to 20 s) and then goes
+  through the panel as usual. If the panel stays unreachable the send is **refused with nothing
+  sent** — and no CLI is started. The same wait protects an answer on its way back to a sender
+  whose panel is mid-repair, and a send or an `await` already under way rides out a rebuild:
+  nothing is sent twice, because an unreachable socket means nothing left.
+- A panel whose status call answers with an error counts the same as one that does not answer:
+  its process is alive and has the conversation open.
+- A session that only *discovery* chose (nothing named it) is never delivered into a panel of
+  another window because it was waited for; that stays reserved for sessions named in `session_id`.
+- A send that names **no** session still picks among the panels that answer. While the focused
+  tab's panel is mid-repair (a few seconds), that is another tab's conversation — one more
+  reason to pass `session_id` for anything that is not you watching the screen.
+- A panel process that does not list its sessions — a shim started before this existed — is
+  never assumed to hold one: nothing is known about what it holds, so nothing is blocked.
+- A registration whose pid has since been given to another process (a killed shim, a reboot)
+  is told apart by the process's age and removed, so it cannot hold a session hostage.
+
+**Registrations of other machines are ignored.** A shared home directory carries every node's
+registrations, and a pid or a socket path means something only to the kernel that issued it. A
+registration records the boot id of the kernel it runs on (`/proc/sys/kernel/random/boot_id`, or
+`kern.bootsessionuuid` on macOS) and the hostname. A record whose boot id is not this kernel's
+— another node's, or one left by an earlier boot of this machine — is skipped before its pid or
+socket is interpreted, and is never deleted: the pid that looks dead here may be alive over
+there. The boot id decides, not the hostname, because a laptop's hostname follows the network it
+is on; the hostname only decides where no boot id can be read. A record written before either
+was recorded is read as it always was.
+
+**Upgrading.** A shim keeps running the code it was started with, so a panel opened before this
+change has no watchdog, keeps its socket in `~/.cross-agent/panels`, and does not list its
+sessions — nothing is assumed about what it holds, and it is not repaired. Reloading the editor
+window (or reopening the panel) starts one that is. An older bridge on another node that shares the
+home directory removes a registration whose socket path it cannot see; a current shim writes it
+again within a few seconds.
 
 > [!WARNING]
 > The shim is a process wedged between the extension and the agent. It can break when the extension updates, and `chatgpt.cliExecutable` is an application-scoped setting the extension itself marks "DEVELOPMENT ONLY."
@@ -924,6 +992,7 @@ Nothing comes back from the turn that reads a reply: the bridge relays answers t
 | Variable | Default | Description |
 |---|---|---|
 | `CROSS_AGENT_HOME` | `~/.cross-agent` | Location of the registry, locks, logs, delivery records and panel registrations. Must be a directory of the bridge's own — see below |
+| `CROSS_AGENT_RUNTIME_DIR` | `$XDG_RUNTIME_DIR/cross-agent`, else `/tmp/cross-agent-<uid>` | Where a panel shim binds its socket. Must be on storage local to the machine (not a network filesystem) and a directory of your own: it is created `0700`, and a symlink, a file or another account's directory is refused. See [When a panel's socket stops answering](#when-a-panels-socket-stops-answering) |
 | `CROSS_AGENT_ACTIVE_WINDOW_MIN` | `240` | Maximum elapsed time (minutes) for a session to still count as active |
 | `CROSS_AGENT_MAX_HOPS` | `4` | Maximum number of relays per conversation |
 | `CROSS_AGENT_TIMEOUT` | `600` | CLI inactivity limit (seconds). Output or target transcript writes reset it; active turns have no wall-clock limit. Doesn't make the caller wait |
@@ -1038,6 +1107,10 @@ PYTHONPATH=src .venv/bin/python tests/copilot_caller_mcp.py
 PYTHONPATH=src .venv/bin/python tests/shim_roundtrip.py          # 1 Codex turn
 PYTHONPATH=src .venv/bin/python tests/claude_shim_roundtrip.py   # 2 Claude turns
 PYTHONPATH=src .venv/bin/python tests/grok_shim_roundtrip.py     # 2 Grok turns (state in a throwaway dir)
+
+# A real shim process whose listener is broken the way issue #28 reports, in front of a stand-in
+# agent: it must rebuild the listener on its own and lose nothing (no agent turns)
+PYTHONPATH=src .venv/bin/python tests/shim_listener_repair.py
 
 # Protocol handshake + discovery + all 3 guards (consumes no agent turns)
 PYTHONPATH=src .venv/bin/python tests/smoke_mcp.py
