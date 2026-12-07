@@ -738,6 +738,12 @@ agent, its conversations and every turn already accepted are untouched, so a bri
 back finds them where it left them; no window reload is needed. Repairs are logged in
 `~/.cross-agent/logs/shim-<agent>.log`.
 
+A listener that has requests **queued and not yet accepted** is busy, not broken, and is left
+alone: a full queue refuses (macOS) or stalls (Linux) a connect just like a dead pathname does,
+and replacing the listener would reset every request waiting in it. A dead pathname has nothing
+queued, since nobody can reach it. A registration written by the shim of pull request #29, which
+names its machine `hostname`, is told apart from this node's like any other.
+
 **An unreachable panel is not a closed panel.** Before, a shim whose socket did not answer was
 skipped, and its session fell through to a headless resume — a second writer, which the panel
 that still held the thread rejected with `thread already has an active writer`. Now:

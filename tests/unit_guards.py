@@ -8129,13 +8129,15 @@ _PANEL_TIMING = ('LISTENER_CHECK_SECONDS', 'LISTENER_RECHECK_SECONDS', 'LISTENER
 
 
 @contextlib.contextmanager
-def _live_panel(sessions=('sid-held',), directories=None):
+def _live_panel(sessions=('sid-held',), directories=None, start=True):
     """A running `_LiveShim` with everything it writes inside a temporary directory.
 
     The loops are sped up so that a repair takes a fraction of a second, and the bridge-side
     waits with them. Short directory names: a unix socket path may not exceed 104 bytes.
     `directories` replaces the list of places a listener may be bound, as a callable taking the
     temporary root; by default only the two configured ones, never the user's real temp dir.
+    `start=False` hands back a shim that has nothing running yet, for a test that drives it
+    one step at a time.
     """
     from cross_agent_mcp import uihook
     saved = {name: getattr(panel, name) for name in _PANEL_TIMING}
@@ -8158,7 +8160,8 @@ def _live_panel(sessions=('sid-held',), directories=None):
         uihook.REPAIR_POLL_SECONDS = 0.05
         try:
             shim = _LiveShim(sessions)
-            shim.start_side_channel()
+            if start:
+                shim.start_side_channel()
             yield shim
         finally:
             if shim is not None:
@@ -9042,6 +9045,173 @@ def test_a_session_chosen_by_discovery_is_not_delivered_into_another_window() ->
         uihook.is_enabled, discovery.find_session, discovery.find_active_session = originals
 
 
+# The cases below came out of comparing this fix with the independent one proposed in pull
+# request #29: its listener tests are a second opinion on the same failure, and three things
+# in them were not covered here.
+
+def _ask_raw(path: str, payload: dict, timeout: float = 5.0) -> dict:
+    """One request on a plain connection, with none of the bridge's retrying around it."""
+    import socket
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        client.connect(path)
+        client.sendall((json.dumps(payload) + '\n').encode('utf-8'))
+        buffer = b''
+        while b'\n' not in buffer:
+            chunk = client.recv(65536)
+            if not chunk:
+                raise ConnectionError('closed without an answer')
+            buffer += chunk
+        return json.loads(buffer.split(b'\n', 1)[0].decode('utf-8'))
+    finally:
+        client.close()
+
+
+def test_a_request_already_accepted_survives_the_listener_being_replaced() -> None:
+    """The connection belongs to its own thread, not to the listener that accepted it."""
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        record = _registration_of(shim)
+        accepted = uihook.send('hello', record, 'sid-held', 5, accept_timeout=2)
+        answers = []
+
+        def wait_for_the_turn():
+            try:
+                answers.append(_ask_raw(record['socket'], {
+                    'op': 'await', 'injectionId': accepted['injectionId'], 'timeout': 15}, 20))
+            except Exception as e:
+                answers.append(e)
+
+        waiter = threading.Thread(target=wait_for_the_turn)
+        waiter.start()
+        time.sleep(0.4)   # connected, and the shim is holding it until the turn is over
+        first_listener = shim._listener
+        _break_listener_like_the_report(record['socket'])
+        check('the listener is replaced while that request is still open',
+              _wait_for(lambda: shim._listener is not first_listener and _status_ok(shim)))
+        shim.turn.finish()
+        waiter.join(timeout=20)
+        check('and the request opened before the replacement is answered after it',
+              len(answers) == 1 and isinstance(answers[0], dict) and answers[0].get('ok') is True
+              and answers[0].get('reply') == 'the answer', str(answers))
+
+
+def test_a_full_accept_queue_is_not_taken_for_a_dead_listener() -> None:
+    """A connect to a full queue is refused on macOS and stalls on Linux - like a dead binding.
+
+    Replacing the listener then would reset every request waiting in it.
+    """
+    import socket
+    saved_backlog = panel.SOCKET_BACKLOG
+    panel.SOCKET_BACKLOG = 2
+    waiting = []
+    try:
+        with _live_panel(start=False) as shim:
+            shim._open_listener()
+            shim.register()
+            original = shim._listener
+            for _ in range(30):
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                client.settimeout(0.3)
+                try:
+                    client.connect(shim.socket_path)
+                    client.sendall(b'{"op": "status"}\n')
+                except OSError:
+                    client.close()
+                    break
+                waiting.append(client)
+            check('with nothing accepting, the queue fills up and the next connect fails',
+                  len(waiting) >= 1 and _connect_error(shim.socket_path) is not None,
+                  f'{len(waiting)} queued, {_connect_error(shim.socket_path)}')
+            check('so a probe of the shim\'s own pathname reports a failure, as it would for a '
+                  'dead one', shim._probe_own_socket() is not None)
+
+            shim._mend_listener()
+            check('yet the watchdog leaves that listener, and the requests in it, alone',
+                  shim._listener is original and shim._last_repair_failure is None)
+
+            shim._acceptor = shim._start_thread(shim.serve_socket)
+            replies = []
+            for client in waiting:
+                client.settimeout(5)
+                try:
+                    replies.append(json.loads(client.recv(65536).split(b'\n', 1)[0]).get('ok'))
+                except Exception as e:
+                    replies.append(type(e).__name__)
+            check('and once something accepts, every request that was waiting is answered',
+                  replies == [True] * len(waiting), str(replies))
+
+            _break_listener_like_the_report(shim.socket_path)
+            shim._mend_listener()
+            check('while a dead pathname with nothing queued is still replaced, as before',
+                  shim._listener is not original and _status_ok(shim))
+            shim.unregister()
+    finally:
+        panel.SOCKET_BACKLOG = saved_backlog
+        for client in waiting:
+            client.close()
+
+
+def test_a_connection_is_closed_whatever_the_request_was() -> None:
+    """An empty health-check connection and an oversized request used to leave it to the GC."""
+
+    class Connection:
+        def __init__(self, chunks):
+            self.chunks, self.closed, self.sent = list(chunks), 0, b''
+
+        def recv(self, size):
+            return self.chunks.pop(0) if self.chunks else b''
+
+        def sendall(self, data):
+            self.sent += data
+
+        def close(self):
+            self.closed += 1
+
+    with _live_panel(start=False) as shim:
+        cases = (
+            ('one that sends nothing', [], False),
+            ('one that never ends its line', [b'x' * (panel.MAX_REQUEST_BYTES + 1)], False),
+            ('one that sends something that is not JSON', [b'not json\n'], True),
+            ('and an ordinary one', [b'{"op": "ping"}\n'], True),
+        )
+        for label, chunks, answered in cases:
+            connection = Connection(chunks)
+            shim._serve_client(connection)
+            check(f'{label} is closed, once, '
+                  + ('after an answer' if answered else 'with nothing sent back'),
+                  connection.closed == 1 and bool(connection.sent) == answered,
+                  f'closed={connection.closed} sent={connection.sent[:60]!r}')
+
+
+def test_a_registration_written_by_the_pull_request_shim_is_not_taken_for_a_local_one() -> None:
+    """That shim names its machine `hostname`, where this one says `host` and records the boot."""
+    from cross_agent_mcp import uihook
+    with _live_panel() as shim:
+        shim.unregister()
+        directory = panel.REGISTRY_DIR
+        elsewhere = dict(boot=None, host=None, hostname='another-node.example',
+                         socket='/nowhere/g.sock')
+        foreign = _write_registration(directory, 'codex-another-node-1', **elsewhere)
+        foreign_dead = _write_registration(directory, 'codex-another-node-2',
+                                           **{**elsewhere, 'pid': _dead_pid()})
+        here = _write_registration(directory, 'codex-this-node-1', boot=None, host=None,
+                                   hostname=panel.NODE_NAME, socket='/nowhere/h.sock')
+        listed = {s['registry_path'] for s in uihook.list_shims('codex')}
+        check('a registration naming another machine that way is not read as a panel here',
+              foreign not in listed and foreign_dead not in listed)
+        check('and is left where it is, whichever way its pid looks from this machine',
+              os.path.exists(foreign) and os.path.exists(foreign_dead))
+        check('while one naming this machine is read like any other of its own', here in listed)
+
+        gone = _write_registration(directory, 'codex-this-node-2', boot=None, host=None,
+                                   hostname=panel.NODE_NAME, pid=_dead_pid(),
+                                   socket='/nowhere/i.sock')
+        uihook.list_shims('codex')
+        check('and a dead one of this machine is cleaned up as usual', not os.path.exists(gone))
+
+
 def run_all() -> None:
     test_the_codex_launcher_uses_extension_discovery()
     test_the_suite_writes_nowhere_near_the_real_bridge()
@@ -9269,6 +9439,10 @@ def run_all() -> None:
     test_a_retry_does_not_follow_a_pid_that_was_handed_to_another_process()
     test_the_receipt_never_waits_for_a_panel_to_be_repaired()
     test_a_session_chosen_by_discovery_is_not_delivered_into_another_window()
+    test_a_request_already_accepted_survives_the_listener_being_replaced()
+    test_a_full_accept_queue_is_not_taken_for_a_dead_listener()
+    test_a_connection_is_closed_whatever_the_request_was()
+    test_a_registration_written_by_the_pull_request_shim_is_not_taken_for_a_local_one()
 
 if __name__ == '__main__':
     # The delivery directory used to be redirected here on its own, because finished jobs left

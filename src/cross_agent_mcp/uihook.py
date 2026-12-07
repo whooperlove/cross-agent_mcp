@@ -74,8 +74,17 @@ def _is_this_node(record: Dict[str, Any]) -> bool:
     boot, mine = record.get('boot'), boot_session()
     if boot and mine:
         return boot == mine
-    host = record.get('host')
+    host = _record_host(record)
     return not host or host == NODE_NAME
+
+
+def _record_host(record: Dict[str, Any]) -> Optional[str]:
+    """The machine a registration names. `hostname` is what the pull request #29 shim writes.
+
+    A panel started from that branch's code may still be running on a shared home, and its
+    record has to be told from this node's like any other, not taken for one of ours.
+    """
+    return record.get('host') or record.get('hostname') or None
 
 
 def _forget_shim(path: str, record: Dict[str, Any]) -> None:
@@ -85,7 +94,8 @@ def _forget_shim(path: str, record: Dict[str, Any]) -> None:
     socket_path = record.get('socket')
     # A record from before the node was recorded may sit in a shared home next to a socket that
     # another machine's shim is still using; only the record was ever this code's to remove.
-    if isinstance(socket_path, str) and socket_path and (record.get('boot') or record.get('host')):
+    if (isinstance(socket_path, str) and socket_path
+            and (record.get('boot') or _record_host(record))):
         # only a socket: a registration is a file a person can edit, and what it names is not
         # something to delete on its say-so
         with contextlib.suppress(OSError):

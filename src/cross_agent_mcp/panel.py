@@ -17,6 +17,7 @@ import logging
 import logging.handlers
 import os
 import re
+import select
 import socket
 import stat
 import subprocess
@@ -611,23 +612,28 @@ class PanelShim:
         return {'ok': False, 'error': f'unknown op: {operation}'}
 
     def _serve_client(self, connection: socket.socket) -> None:
+        # closed on every way out, an empty health-check connection or an oversized request included
         try:
-            buffer = b''
-            while b'\n' not in buffer:
-                chunk = connection.recv(65536)
-                if not chunk:
-                    return
-                buffer += chunk
-                if len(buffer) > MAX_REQUEST_BYTES:
-                    return
-            response = self._handle_request(json.loads(buffer.split(b'\n', 1)[0].decode('utf-8')))
-        except Exception as e:
-            response = {'ok': False, 'error': f'{type(e).__name__}: {e}'}
+            try:
+                buffer = b''
+                while b'\n' not in buffer:
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        return
+                    buffer += chunk
+                    if len(buffer) > MAX_REQUEST_BYTES:
+                        return
+                response = self._handle_request(
+                    json.loads(buffer.split(b'\n', 1)[0].decode('utf-8')))
+            except Exception as e:
+                response = {'ok': False, 'error': f'{type(e).__name__}: {e}'}
 
-        with contextlib.suppress(Exception):
-            connection.sendall((json.dumps(response, ensure_ascii=False) + '\n').encode('utf-8'))
-        with contextlib.suppress(Exception):
-            connection.close()
+            with contextlib.suppress(Exception):
+                connection.sendall(
+                    (json.dumps(response, ensure_ascii=False) + '\n').encode('utf-8'))
+        finally:
+            with contextlib.suppress(Exception):
+                connection.close()
 
     def _log(self) -> logging.Logger:
         return getattr(self, 'log', None) or shim_logger(self.agent)
@@ -722,6 +728,20 @@ class PanelShim:
             with contextlib.suppress(Exception):
                 probe.close()
 
+    def _has_clients_waiting(self) -> bool:
+        """Whether the live listener has connections queued that nothing has accepted yet.
+
+        A dead pathname never has any: nobody can connect through it. Whoever is queued got to
+        this listener, so it is working - merely busy or briefly not accepted from.
+        """
+        listener = self._listener
+        if listener is None:
+            return False
+        try:
+            return bool(select.select([listener], [], [], 0)[0])
+        except (OSError, ValueError):
+            return False
+
     def _mend_listener(self) -> None:
         if self._listener is None:
             reason: Optional[str] = 'there is no listener'
@@ -731,6 +751,11 @@ class PanelShim:
                 # one more look before blaming the listener for a slow moment
                 time.sleep(LISTENER_RECHECK_SECONDS)
                 reason = self._probe_own_socket()
+            if reason is not None and self._has_clients_waiting():
+                # A full accept queue refuses a connect (macOS) or stalls it (Linux) exactly as a
+                # dead binding does. Replacing the listener would reset every request waiting in
+                # it, so the queue is left to drain, and looked at again on the next pass.
+                return
         if reason is not None:
             self._open_listener()
             self._last_repair_failure = None
