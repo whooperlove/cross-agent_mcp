@@ -4,7 +4,7 @@
 ![Platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey)
 ![License: MIT](https://img.shields.io/badge/license-MIT-green)
 
-**Let your Claude Code, Codex, Grok Build and Copilot sessions talk to each other, live, without losing their existing context.**
+**Let your Claude Code, Codex, Grok Build, Copilot and OpenCode sessions talk to each other, live, without losing their existing context.**
 
 Copilot support targets **existing VS Code Agent Host sessions**, including sessions using custom
 models. It connects to VS Code's authenticated local Agent Host Protocol (AHP) endpoint; the
@@ -12,13 +12,16 @@ model, tools and approvals remain managed by the existing host. Copilot does not
 fallback described below and requires an exact session name, UUID or Copilot session URI.
 
 cross-agent MCP is a relay MCP server for the coding agents you already have running —
-**Claude Code**, **Codex**, **Grok Build** and **Copilot**. Any one of them can hand a message to
-another through `send_to_codex` / `send_to_claude` / `send_to_grok` / `send_to_copilot`, keeping
+**Claude Code**, **Codex**, **Grok Build**, **Copilot** and **OpenCode**. Any one of them can hand a message to
+another through `send_to_codex` / `send_to_claude` / `send_to_grok` / `send_to_copilot` /
+`send_to_opencode`, keeping
 both sides' existing context. Claude, Codex and Grok work in VS Code or a plain terminal:
 the bridge finds their **currently active session** from the transcript on disk and
 **resumes it**. Their optional panel shims make the exchange render live in the real chat
 panel, as covered in [section 3](#3-registration). Copilot requires VS Code and uses its
-existing Agent Host session directly.
+existing Agent Host session directly. OpenCode needs no shim either: one background service
+owns every session, so a turn the bridge starts shows up in an open TUI by itself, and
+replies are queued back into the sender's session through that same service.
 
 Use `send_to_copilot(session_id="copilot-test", message="...")` for an existing Copilot
 conversation. `list_agent_sessions(agent="copilot")` includes its editor UUID, host URI,
@@ -72,21 +75,21 @@ the human.
 - [License](#license)
 
 ```
-          VS Code or Terminal                 VS Code Agent Host
-                   │                                  │
-        ┌──────────┼──────────┐                       │
-        │          │          │                       │
-      Claude     Codex       Grok                   Copilot
-     session A  thread B   session C                chat D
-        │          │          │                       │
-        └───────────── cross-agent MCP ────────────────┘
+          VS Code or Terminal                 VS Code Agent Host        OpenCode service
+                   │                                  │                        │
+        ┌──────────┼──────────┐                       │                        │
+        │          │          │                       │                        │
+      Claude     Codex       Grok                   Copilot                 OpenCode
+     session A  thread B   session C                chat D                session E
+        │          │          │                       │                        │
+        └───────────── cross-agent MCP ───────────────┴────────────────────────┘
                               │
                       session registry
-               (~/.cross-agent/registry.json)
+                (~/.cross-agent/registry.json)
 ```
 
 Any of these can reach any other through the same hub — across products (Claude ↔ Codex ↔
-Grok ↔ Copilot), or between sessions within the same product (see the
+Grok ↔ Copilot ↔ OpenCode), or between sessions within the same product (see the
 same-agent rows in the table below, and [section 6](#6-preventing-infinite-calls) for how
 that's gated).
 
@@ -103,11 +106,15 @@ that's gated).
 | Claude, Codex, Grok → Copilot | `send_to_copilot` | Authenticated AHP `chat/turnStarted` on an existing default chat; no shim | Refused; no CLI fallback |
 | Copilot → Claude, Codex, Grok | Matching `send_to_claude` / `send_to_codex` / `send_to_grok` | The target's panel shim, as above | The target's CLI resume, as above |
 | Copilot → Copilot¹ | `send_to_copilot` | Same existing-host AHP transport | Refused; no CLI fallback |
+| Claude, Codex, Grok, Copilot → OpenCode | `send_to_opencode` | `opencode run --session <id>` — a client of the same background service a TUI watches, so the turn renders in an open TUI with no shim | (there is no other path, and no second writer to avoid) |
+| OpenCode → Claude, Codex, Grok, Copilot | Matching `send_to_*` | The target's transport, as above | The target's fallback, as above |
+| OpenCode → OpenCode¹ | `send_to_opencode` | The same service, another session | — |
 
 ¹ Same-agent rows need an explicit target — `allow_same_agent=true` or a `session_id` for
 Claude and Grok, a `session_id` for Codex. Copilot always needs `session_id` or a sticky pin;
 using that pin for Copilot → Copilot also needs `allow_same_agent=true` — see
-[section 6](#6-preventing-infinite-calls).
+[section 6](#6-preventing-infinite-calls). OpenCode works like Claude and Grok:
+`allow_same_agent=true` or an explicit `session_id`.
 
 With the shim attached, the exchange **renders directly in the real VS Code panel** (see section 3).
 
@@ -146,6 +153,12 @@ registered default-chat metadata. It never uses a target pin or a shared runtime
 caller address. An invalid SDK binding or a conflict stops a send; see
 [Copilot registration](#copilot-vs-code-agent-host).
 
+OpenCode works like Codex: one background service hosts every session of a directory, so the
+process tree alone can only say "this service". OpenCode therefore attaches
+`ai.opencode/sessionID` to every MCP tool call, and the bridge uses the id the calling
+session declares about itself as the reply address. A malformed one is refused rather than
+guessed at.
+
 The address is also written into the envelope — like the From line of an email.
 
 ```
@@ -166,7 +179,10 @@ A request is addressed: somebody chose a session and sent to it, and resuming th
 Return traffic is delivered through that session's live editor transport. For Claude, Codex
 and Grok, this requires a panel. Copilot can also receive it on its caller's own verified
 SDK session while the chat is hidden; the exact binding and host ownership are checked again
-before dispatch. Return delivery never resumes a CLI or starts another SDK runtime.
+before dispatch. OpenCode's route is its background service: the reply is queued into the
+sender's session there — rendered by an open TUI, executed by the service alone when none is
+— so it lands even while the sender is mid-turn. Return delivery never resumes a CLI or
+starts another SDK runtime.
 
 When the sender has neither an available panel nor that verified Copilot return route:
 
@@ -183,8 +199,10 @@ existing host even when the target chat is hidden.
 ## 1. Requirements
 
 - macOS / Linux, Python 3.10+
-- For each CLI product you relay to: `claude` (Claude Code 2.x), `codex` (0.146+), or
-  `grok` (Grok Build, developed against 1.0.44)
+- For each CLI product you relay to: `claude` (Claude Code 2.x), `codex` (0.146+),
+  `grok` (Grok Build, developed against 1.0.44), or `opencode` (OpenCode V2, developed
+  against 2.4.6 — its background service holds every session, so it must be reachable:
+  `opencode service status`)
 - Every CLI you use logged in (`grok login`, or `XAI_API_KEY` — see
   [What a spawned agent CLI inherits](#what-a-spawned-agent-cli-inherits))
 - For Copilot: VS Code with an existing Copilot Agent Host default chat, including a chat
@@ -243,6 +261,51 @@ default_tools_approval_mode = "approve"   # so the UI doesn't show an approval p
 ```
 
 `default_tools_approval_mode` has no corresponding flag on `codex mcp add`, so it's added directly to config.toml. Valid values are `auto` / `prompt` / `writes` / `approve`; use `approve` to stop the approval prompt from popping up every time (`auto` kept asking). This does **not** fix the cancellation problem with headless `codex exec` (see section 9). Clicking **"Always allow"** once on the UI prompt has the same effect.
+
+### OpenCode
+
+OpenCode registers MCP servers in its own configuration, and picks up changes without a
+restart. Register the bridge globally (available in every project):
+
+```bash
+opencode mcp add cross-agent --global \
+  -- ~/project/cross-agent_mcp/run-server.sh
+```
+
+That writes the following into `~/.config/opencode/opencode.json` (drop `--global` and run
+the command from a project to register it for that project only):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "cross-agent": {
+        "type": "local",
+        "command": ["~/project/cross-agent_mcp/run-server.sh"]
+      }
+    }
+  }
+}
+```
+
+No shim, extension or editor setting is needed. One background service
+(`opencode service`) owns every session — the TUI is only a client of it — so:
+
+- a turn the bridge starts with `opencode run --session <id>` renders **live in an open
+  TUI** on its own, the same way a panel shim renders a Claude or Codex exchange;
+- the reply to an OpenCode sender is queued back into its session through the same service
+  (`POST /api/session/<id>/prompt`, delivery `queue`), so it lands even while the sender is
+  mid-turn, and shows up in the TUI when the turn ends;
+- there is never a second writer: `opencode run` and the TUI are both clients of the one
+  service, which serialises everything through the session inbox.
+
+Because OpenCode runs one MCP server per directory rather than per session, the exact
+calling session is taken from the `ai.opencode/sessionID` metadata it attaches to every
+tool call — the same role Codex's `x-codex-turn-metadata` plays.
+
+A session that is mid-turn — in front of a human, in a TUI — is **waited for, not steered
+into**: `opencode run` delivers with `steer`, which would cut into the running turn, so the
+bridge checks the service's active-session set first and retries until the turn ends.
 
 ### Copilot (VS Code Agent Host)
 
@@ -433,6 +496,18 @@ half a sentence ("let me run that") as the answer. Read-only tool calls run with
 every mode, so questions, reviews and reads need nothing set. `acceptEdits` lets it write files;
 `bypassPermissions` lets it run anything, and carries the same warning as the two variables
 above. It applies to new and resumed sessions alike.
+
+OpenCode's headless turns have the same question and a softer default: a permission request
+nobody can answer is **auto-rejected** and the model carries on without that action, so the
+turn survives and says what it could not do. To let a bridged OpenCode turn act instead, set
+`CROSS_AGENT_OPENCODE_AUTO=1`, which passes `--auto` — approve everything not explicitly
+denied — and carries the same warning as the variables above.
+
+```bash
+opencode mcp add cross-agent --global \
+  --env CROSS_AGENT_OPENCODE_AUTO=1 \
+  -- ~/project/cross-agent_mcp/run-server.sh
+```
 
 They affect only the sandbox and permission mode of an agent the bridge **starts**. The bridge's
 own tool calls have a separate approval setting (`default_tools_approval_mode` above for Codex,
@@ -691,6 +766,18 @@ Without this distinction, a session in another window would fall back to a headl
 
 `CROSS_AGENT_UI_HOOK` selects the behavior — `auto` (default: use it if present, fall back to CLI otherwise), `off` (always CLI), `require` (fail instead of silently falling back if the panel can't be found).
 
+#### A thread a terminal TUI holds
+
+The same conflict arises without any editor window: a Codex **TUI in a terminal** holds its
+thread as the single writer, a terminal has no panel to install a shim in, and the headless
+resume is refused with exactly that `thread-store conflict`. The way in is the daemon's
+queue: when a resume is refused because the thread already has a writer, the bridge hands
+the message to `codex queue` instead — the writer that is already there (the TUI the human
+is sitting in) processes it, the exchange shows up in that TUI, and the answer is read from
+the rollout when the turn ends, the same way a panel turn's is. The receipt reports the
+delivery as accepted once the queue has it; a TUI that never gets to the message leaves the
+request `awaiting-peer`, and `bridge_status(delivery_id=...)` shows its progress.
+
 For Copilot, `auto` and `require` use its existing Agent Host endpoint; `off` refuses delivery
 because there is no CLI fallback.
 
@@ -874,7 +961,8 @@ reload 1792633199847-69436: asked 3 running front(s)
 | `send_to_claude(message, ...)` | Sends a message to the active Claude session. **Asynchronous — the response isn't carried back** |
 | `send_to_grok(message, ...)` | Sends a message to the active Grok Build session. **Asynchronous — the response isn't carried back** |
 | `send_to_copilot(message, session_id, ...)` | Sends to an existing Copilot Agent Host default chat by exact name, UUID or URI (or a sticky pin). **Asynchronous; no CLI fallback or new sessions** |
-| `list_agent_sessions(agent, scope, cwd, limit)` | List of sessions the bridge can find (newest first, including active status). `agent` is `claude`, `codex`, `grok`, `copilot`, `both` (Claude and Codex) or `all` (the default, all four) |
+| `send_to_opencode(message, ...)` | Sends a message to the active OpenCode session, through its background service. **Asynchronous — the response isn't carried back** |
+| `list_agent_sessions(agent, scope, cwd, limit)` | List of sessions the bridge can find (newest first, including active status). `agent` is `claude`, `codex`, `grok`, `copilot`, `opencode`, `both` (Claude and Codex) or `all` (the default, all five) |
 | `bridge_status(cwd, scope, delivery_id)` | Diagnostics: who's running, the resolved session, settings, lock state, and **deliveries in flight**. Given a `delivery_id`, it re-reads that one delivery's peer transcript (`peer_transcript`) and panel state (`peer_panel`: whether a turn is running, **whether it's stuck on an approval prompt**) and reports both |
 | `pin_agent_session(agent, session_id, cwd)` | `agent` is `claude`, `codex`, `grok` or `copilot`. Pins a specific session (by id or conversation name). While pinned, no new conversation is opened. Leave it empty to unpin |
 
@@ -939,6 +1027,10 @@ a call with neither is refused before any of this runs, even when a pin exists (
      - Grok:   ~/.grok/sessions/<percent-encoded cwd>/<session-id>/summary.json (+ updates.jsonl)
                session_kind != 'subagent' (a subagent's conversation is filed in the same store)
                the folder is named for the directory, so a scope is decided without opening sessions
+      - OpenCode: one SQLite database, read-only: ~/.local/share/opencode/opencode.db
+                (CROSS_AGENT_OPENCODE_DB points elsewhere)
+                parent_id IS NULL (subagent sessions are children of the one to deliver into)
+                and time_archived IS NULL; ids are `ses_...` and case-sensitive
      - Only counted as "active" if its last record falls within the active window (default 240 min)
      - Sort priority: ① directory match (exact > subdirectory > parent) ② most recently recorded
        Parent directories are only candidates under scope='tree' — since the home directory
@@ -948,6 +1040,8 @@ a call with neither is refused before any of this runs, even when a pin exists (
      - Claude: claude -p --session-id <new uuid> ...
      - Codex:  codex exec --json -C <cwd> ... (id recovered from thread.started)
      - Grok:   grok --single=<message> --session-id <new uuid> ...
+     - OpenCode: opencode run --format json --session ses_<bridge-chosen id>
+                 (the message travels on stdin; `--session` creates the id when it does not exist)
      - The created session gets pinned in the registry, becoming the resume target from the next call on
 ```
 
@@ -1018,6 +1112,10 @@ Nothing comes back from the turn that reads a reply: the bridge relays answers t
 | `CROSS_AGENT_GROK_PERMISSION_MODE` | (unset) | `--permission-mode` passed on Grok calls (`acceptEdits` / `bypassPermissions` / `dontAsk` / `plan`, etc.). Unset, a headless Grok turn cancels a tool call that needs approval |
 | `CROSS_AGENT_CODEX_MODEL` / `CROSS_AGENT_CLAUDE_MODEL` / `CROSS_AGENT_GROK_MODEL` | (unset) | Force a specific model |
 | `CROSS_AGENT_CLAUDE_BIN` / `CROSS_AGENT_CODEX_BIN` / `CROSS_AGENT_GROK_BIN` | `claude` / `codex` / `grok` | CLI path. `grok` falls back to `~/.grok/bin/grok` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
+| `CROSS_AGENT_OPENCODE_BIN` | `opencode` | OpenCode CLI path. Falls back to `~/.opencode/bin/opencode` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
+| `CROSS_AGENT_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | OpenCode's session database, read-only for discovery |
+| `CROSS_AGENT_OPENCODE_MODEL` | (unset) | `-m` for OpenCode runs (`provider/model#variant`) |
+| `CROSS_AGENT_OPENCODE_AUTO` | (unset) | `1` passes `--auto` to `opencode run`: auto-approve permissions not explicitly denied. The same warning as Claude's `bypassPermissions` applies |
 | `CROSS_AGENT_GROK_NAMES_DB` | (the editor's `state.vscdb`) | Where the Grok VS Code extension's conversation names are read from, `:`-separated if several |
 | `CROSS_AGENT_COPILOT_HOST_DB` | VS Code Stable/Insiders defaults | Read-only Agent Host session catalog DB paths, `:`-separated |
 | `CROSS_AGENT_COPILOT_SESSION_DIR` | VS Code Stable/Insiders defaults | Read-only editor session directories; correspond to the host DB paths in order |
@@ -1175,6 +1273,24 @@ every worker exit; `~/.cross-agent/fronts/<pid>.json` holds each running front's
   approval prompt (Claude Code)" is what lets a headless Grok turn call the bridge's own tools
   (checked: with it a default-mode turn called `bridge_status`; a server with no such rule was
   cancelled). A panel session is not affected: the human is there to approve.
+- **OpenCode's headless approvals are auto-rejected, not cancelled.** A bridged OpenCode turn
+  has nobody to answer a permission request, so `opencode run` rejects it and the model
+  carries on — the turn survives, and its answer says what it could not do. Read-only work
+  needs nothing; to let a bridged turn write files and run commands set
+  `CROSS_AGENT_OPENCODE_AUTO=1` (see "Unattended use"), with the usual warning. A TUI session
+  is not affected: the human is there to approve.
+- **OpenCode session titles are usually model-generated.** OpenCode titles a session from its
+  first message unless a human (or the bridge, for a session it creates) set one, and nothing
+  on disk tells the two apart. The title is still what `opencode session list` shows and what
+  a human calls the session, so it resolves as a name — but two sessions can share a
+  generated title, and that name is then refused with both candidates listed rather than
+  guessed at. For anything automated, address OpenCode sessions by their `ses_...` id, or pin
+  them.
+- **An OpenCode reply can start a turn nobody watches.** Replies to an OpenCode sender are
+  queued into its session through the background service, which executes them even when no
+  TUI has the session open. If that turn needs a permission, there is no client to answer it:
+  the service auto-rejects (same rule as a headless run) and the turn carries on. Open a TUI
+  on the session to watch it happen.
 - **Grok loads project files only from a folder it trusts.** The user-level `~/.claude/CLAUDE.md`
   is read whatever the folder, but a project's own `CLAUDE.md` / `AGENTS.md`, its skills, hooks and
   MCP servers are loaded only after the folder has been trusted (`grok --trust` once inside it, or

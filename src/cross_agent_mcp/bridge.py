@@ -26,7 +26,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import caller, config, discovery, outbox, registry, uihook
+from . import caller, config, discovery, opencode, outbox, registry, uihook
 
 
 logger = logging.getLogger('cross_agent_mcp.bridge')
@@ -80,11 +80,24 @@ AGENT_LABEL: Dict[str, str] = {
     config.AGENT_CODEX: 'Codex',
     config.AGENT_GROK: 'Grok',
     config.AGENT_COPILOT: 'Copilot',
+    config.AGENT_OPENCODE: 'OpenCode',
 }
 
 # Agents that can start a session under an id the bridge picks, so the receipt can name the
 # session before the peer has answered. Codex issues its own ids.
-PREASSIGNS_SESSION_ID = (config.AGENT_CLAUDE, config.AGENT_GROK)
+PREASSIGNS_SESSION_ID = (config.AGENT_CLAUDE, config.AGENT_GROK, config.AGENT_OPENCODE)
+
+
+def _new_cli_session_id(agent: str) -> str:
+    """A session id for a conversation the bridge is about to start.
+
+    A uuid for the agents whose stores are keyed by one; OpenCode only requires the `ses_`
+    prefix and generates its own ids from the same alphabet, so the bridge's lookalike is
+    indistinguishable from a native id.
+    """
+    if agent == config.AGENT_OPENCODE:
+        return 'ses_' + uuid.uuid4().hex
+    return str(uuid.uuid4())
 
 # Agents whose editor panel holds exactly one conversation, so a panel can host a new one only
 # while it is idle. Codex's panel can open a thread whenever it is asked to.
@@ -569,14 +582,17 @@ def _announce_stopped_delivery(job: outbox.Job) -> None:
     if not job.sender_session_id or not uihook.is_enabled():
         return
     panel = _panel_session(job.sender_agent, job.sender_session_id, [])
-    if not panel or not panel.get('ui_shim'):
+    shim = (panel or {}).get('ui_shim')
+    if shim is None and job.sender_agent == config.AGENT_OPENCODE:
+        shim = opencode.return_route(job.sender_session_id)
+    if shim is None:
         logger.info(f'_announce_stopped_delivery [skipped]: {job.delivery_id} its sender has no '
                     'live panel to tell')
         return
     hop = int(registry.get_conversation(job.conversation_id).get('hops', job.hop))
     text = _build_notice_envelope(job, max(config.MAX_HOPS - hop, 0))
     # short waits: this runs while the server is exiting
-    uihook.send(text, panel['ui_shim'], job.sender_session_id, timeout=4, accept_timeout=3)
+    uihook.send(text, shim, job.sender_session_id, timeout=4, accept_timeout=3)
 
 
 # set once this process has started to exit, by a stop signal or by `exit_process`
@@ -662,7 +678,14 @@ def exit_process(code: int) -> None:
         os._exit(code)
 
 
-def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) -> subprocess.CompletedProcess:
+def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
+             stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Run a peer CLI to completion. `stdin_text` hands it the message instead of an argument.
+
+    An argument that begins with a dash is read as a flag by every one of these CLIs, and a
+    message is arbitrary text; a pipe is not. OpenCode's `run` reads a piped stdin without a
+    message argument as the message itself.
+    """
     # Every peer CLI the bridge starts is started here, so this is where the setting holds
     # whatever route led to it. `send_message` refuses earlier with a better message; this
     # is the line nothing can step around.
@@ -692,7 +715,8 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) ->
     try:
         # start_new_session puts the CLI in its own process group so the whole tree is killable
         process = subprocess.Popen(
-            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            command, cwd=cwd, env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
@@ -707,15 +731,18 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) ->
     last_activity = time.monotonic()
     output_activity = (0, 0)
     poll_seconds = min(5, max(timeout / 4, 0.01))
+    stdin_pending = stdin_text  # handed over on the first wait only; a retry would re-send it
     try:
         while True:
             # communicate can be retried without losing output. TimeoutExpired carries the
             # bytes collected so far, including a partial UTF-8 character or JSON line.
             remaining = max(timeout - (time.monotonic() - last_activity), 0.01)
             try:
-                stdout, stderr = process.communicate(timeout=min(poll_seconds, remaining))
+                stdout, stderr = process.communicate(
+                    timeout=min(poll_seconds, remaining), input=stdin_pending)
                 break
             except subprocess.TimeoutExpired as e:
+                stdin_pending = None
                 if process.poll() is not None:
                     # The CLI finished, but its tools can still own a pipe. Preserve its
                     # result and clean that leftover group instead of leaking descendants.
@@ -1056,6 +1083,83 @@ def _call_claude(message: str, session_id: Optional[str], cwd: str, env: Dict[st
     }
 
 
+# A Codex thread accepts one writer. When the writer is a live TUI rather than a panel with
+# a shim, `exec resume` is refused with exactly this - and the daemon's queue is the way in.
+CODEX_ACTIVE_WRITER_MARK = 'already has an active writer'
+
+# how often the rollout of a queued-into thread is read while its turn runs
+CODEX_QUEUE_POLL_SECONDS = 15
+
+
+def _queue_to_codex_thread(message: str, session_id: str, cwd: str, env: Dict[str, str],
+                           timeout: int, panel: Dict[str, Any]) -> Dict[str, Any]:
+    """Queue a message into a Codex thread a live TUI holds, and collect its answer.
+
+    The thread-store conflict means somebody is already writing to this thread, and the
+    busy lock means it is not another bridge delivery: it is the TUI the human is sitting
+    in. Starting a second writer beside it is what the CLI just refused, and a terminal TUI
+    has no shim to inject through - but the daemon every Codex client of this home shares
+    accepts a queued message for the thread, and the writer that is already there processes
+    it. The exchange shows up in that TUI, the turn runs there, and the answer is read from
+    the rollout when it ends - the same collection a panel turn gets.
+
+    The message goes as `--message=<text>`: a value given separately would be read as a
+    flag whenever the text begins with a dash. This command is not a peer turn - it hands
+    the message to a session that is already running - so it is not started through
+    `_run_cli` and nothing counts it as a headless resume.
+    """
+    try:
+        completed = subprocess.run(
+            [config.CODEX_BIN, 'queue', f'--thread={session_id}', f'--message={message}'],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise outbox.NotDeliveredError(f'CLI not found: {config.CODEX_BIN}')
+    except subprocess.TimeoutExpired:
+        raise BridgeError('codex queue did not answer within 60s; nothing was delivered')
+
+    if completed.returncode != 0 or 'Queued message' not in (completed.stdout or ''):
+        detail = (completed.stderr or completed.stdout or '').strip()[-400:]
+        raise BridgeError(f'queueing into Codex thread {session_id} failed: '
+                          f'{detail or "no confirmation printed"}')
+
+    on_accepted = panel.get('on_accepted')
+    if on_accepted is not None:
+        on_accepted({'sessionId': session_id})
+    if not panel.get('wants_result', True):
+        # a reply is complete the moment it lands; nobody reads what the peer says next
+        return {'session_id': session_id, 'reply': '', 'is_new_session': False,
+                'usage': None, 'cost_usd': None}
+
+    patience = panel.get('patience') or timeout
+    request_token = panel.get('request_token')
+    on_progress = panel.get('on_progress')
+    started = time.time()
+    is_progress_reported = False
+    while True:
+        job = outbox.current_job()
+        if job is not None and job.is_lock_lost:
+            raise BridgeError('the bridge lost ownership of the session busy lock; the '
+                              "peer's turn may still be running")
+        answer = _transcript_answer(config.AGENT_CODEX, session_id, started, request_token)
+        if answer is not None:
+            return {'session_id': session_id, 'reply': answer.strip(),
+                    'is_new_session': False, 'usage': None, 'cost_usd': None,
+                    'is_reply_confirmed_by_transcript': True}
+        if not is_progress_reported and time.time() - started >= patience:
+            is_progress_reported = True
+            note = (f'The message was queued into a Codex TUI session and its turn is '
+                    f'still running after {round(time.time() - started)}s. The bridge is '
+                    'still collecting its answer and will send it back when the turn '
+                    'ends. Do not resend this request.')
+            logger.info(f'_queue_to_codex_thread [still running]: {request_token}')
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(note)
+        time.sleep(CODEX_QUEUE_POLL_SECONDS)
+
+
 def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str, str],
                 timeout: int, ui_shim: Optional[Dict[str, Any]] = None,
                 title: Optional[str] = None, **panel: Any) -> Dict[str, Any]:
@@ -1063,7 +1167,9 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
 
     With a shim available the turn is started on the app-server the editor panel is attached
     to, so the exchange shows up in the panel. Otherwise the thread is resumed over the CLI,
-    which keeps the context but stays invisible to the panel until it is reopened.
+    which keeps the context but stays invisible to the panel until it is reopened. A thread
+    a live TUI holds refuses the resume as a second writer; that case is queued through the
+    daemon instead, and the TUI - the writer that is already there - processes it.
     """
     if ui_shim:
         return _call_via_panel(message, session_id, ui_shim, timeout, cwd, title, **panel)
@@ -1083,6 +1189,13 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
     command.append(message)
 
     completed = _run_cli(command, cwd, _running_as(env, config.AGENT_CODEX, session_id), timeout)
+
+    if (not is_new and session_id and CODEX_ACTIVE_WRITER_MARK
+            in (completed.stderr or '') + (completed.stdout or '')):
+        # The thread has a writer: a TUI the human is sitting in, since the bridge's own
+        # deliveries are serialized by the busy lock long before here. The resume delivered
+        # nothing, so nothing is lost by taking the queue instead.
+        return _queue_to_codex_thread(message, session_id, cwd, env, timeout, panel)
 
     thread_id: Optional[str] = None
     reply = ''
@@ -1202,6 +1315,104 @@ def _call_grok(message: str, session_id: Optional[str], cwd: str, env: Dict[str,
     }
 
 
+def _call_opencode(message: str, session_id: Optional[str], cwd: str, env: Dict[str, str],
+                   timeout: int, ui_shim: Optional[Dict[str, Any]] = None,
+                   title: Optional[str] = None, **panel: Any) -> Dict[str, Any]:
+    """Resume (or create) an OpenCode session and return its final message.
+
+    Every OpenCode session lives in the one background service, and `opencode run` is a client
+    of that service - like a TUI, not a second writer. So the CLI path and the "panel" are the
+    same thing: a turn started here shows up in an open TUI on its own, and no shim exists to
+    install.
+
+    The message goes in over stdin rather than as an argument: an argument beginning with a
+    dash would be read as a flag, and `run` treats a piped stdin with no argument as the
+    message. `--format json` streams an event per line, each carrying the session id; the
+    answer is the text of the last assistant message.
+
+    A session that is mid-turn - in front of a human, in a TUI - is waited for rather than
+    steered: `run` delivers with `steer`, which would cut into the running turn, so the busy
+    check refuses first and the outbox retries until the turn ends.
+    """
+    if ui_shim:
+        # return traffic: the reply is handed to the service, queued behind any running turn,
+        # and nobody reads what the sender says next
+        response = uihook.send(message, ui_shim, session_id, timeout)
+        _raise_for_panel_failure(response)
+        return {'session_id': session_id or '', 'reply': '', 'is_new_session': False,
+                'usage': None, 'cost_usd': None}
+
+    if session_id:
+        active = opencode.active_session_ids()
+        if active is not None and session_id in active:
+            # retried by the outbox with backoff, for as long as the delivery's patience holds
+            raise outbox.PeerBusyError(
+                f'OpenCode session {session_id} is in the middle of a turn; the message waits '
+                'for it to finish rather than steering into it')
+
+    is_new = bool(panel.get('is_new_session')) or session_id is None
+    target_id = session_id or _new_cli_session_id(config.AGENT_OPENCODE)
+
+    command = [config.OPENCODE_BIN, 'run', '--format', 'json', '--session', target_id]
+    if is_new and title:
+        # only applied by `run` when it creates the session - a resume keeps its own name
+        command += ['--title', title]
+    if config.OPENCODE_AUTO:
+        command += ['--auto']
+    if config.OPENCODE_MODEL:
+        command += ['--model', config.OPENCODE_MODEL]
+
+    completed = _run_cli(command, cwd, _running_as(env, config.AGENT_OPENCODE, target_id),
+                         timeout, stdin_text=message)
+
+    # the events are one JSON object per line; `text` events carry only the new slice of a
+    # part, so they are accumulated per assistant message and the last one that said anything
+    # is the answer - narration between tool calls belongs to earlier messages
+    texts: Dict[str, str] = {}
+    order: List[str] = []
+    seen_session: Optional[str] = None
+    errors: List[str] = []
+    for line in completed.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        seen_session = event.get('sessionID') or seen_session
+        if event.get('type') == 'error':
+            errors.append(json.dumps(event.get('error') or event, ensure_ascii=False)[:400])
+        elif event.get('type') == 'text':
+            part = event.get('part') if isinstance(event.get('part'), dict) else {}
+            message_id = str(part.get('messageID') or '')
+            if message_id:
+                if message_id not in texts:
+                    order.append(message_id)
+                texts[message_id] = texts.get(message_id, '') + str(part.get('text') or '')
+
+    reply = ''
+    for message_id in reversed(order):
+        if texts.get(message_id, '').strip():
+            reply = texts[message_id].strip()
+            break
+
+    if not reply:
+        detail = '; '.join(errors) or (completed.stderr or completed.stdout or '').strip()[-800:]
+        raise BridgeError(f'opencode run returned no answer (exit={completed.returncode}): '
+                          f'{detail}{_auth_hint(env)}')
+
+    return {
+        'session_id': str(seen_session or target_id),
+        'reply': reply,
+        'is_new_session': is_new,
+        'usage': None,
+        'cost_usd': None,
+    }
+
+
 def _call_copilot(message: str, session_id: Optional[str], cwd: str,
                   env: Dict[str, str], timeout: int,
                   ui_shim: Optional[Dict[str, Any]] = None,
@@ -1214,7 +1425,8 @@ def _call_copilot(message: str, session_id: Optional[str], cwd: str,
 
 
 CALLERS = {config.AGENT_CLAUDE: _call_claude, config.AGENT_CODEX: _call_codex,
-           config.AGENT_GROK: _call_grok, config.AGENT_COPILOT: _call_copilot}
+           config.AGENT_GROK: _call_grok, config.AGENT_COPILOT: _call_copilot,
+           config.AGENT_OPENCODE: _call_opencode}
 
 
 # ------------------------------------------------------------------ dispatch
@@ -1224,6 +1436,7 @@ PANEL_SETTING = {
     config.AGENT_CLAUDE: 'claudeCode.claudeProcessWrapper -> claude-shim.sh',
     config.AGENT_GROK: 'grok.cliPath -> grok-shim.sh',
     config.AGENT_COPILOT: 'VS Code Agent Host local endpoint (no shim installation required)',
+    config.AGENT_OPENCODE: 'the OpenCode background service (no shim installation required)',
 }
 
 
@@ -1334,6 +1547,19 @@ def _return_shim(agent: str, session_id: str, delivery_id: str,
     So return traffic goes into a panel or it does not go. `_announce_stopped_delivery` has
     always held this rule for the notice it sends; it belongs to every route back.
     """
+    if agent == config.AGENT_OPENCODE:
+        # OpenCode's "panel" is its background service: a session it holds is reachable, open
+        # in a TUI or not, and the reply is queued into it without resuming anything. It
+        # honours CROSS_AGENT_UI_HOOK like any live transport does.
+        if not uihook.is_enabled():
+            return None
+        route = opencode.return_route(session_id)
+        if route is None:
+            logger.info(f'_return_shim [no service]: {delivery_id} {what} for opencode session '
+                        f'{session_id} has no reachable OpenCode service holding it; not '
+                        'resuming it')
+        return route
+
     panel: Optional[Dict[str, Any]] = None
     # resolved fresh: the sender's panel may have opened, closed or moved during the turn
     with contextlib.suppress(Exception):
@@ -1386,7 +1612,10 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
             # registry compares ids as plain strings: a session named in capitals resolved
             # perfectly well, missed its own open panel, and was delivered by starting a
             # second process for it - with the conversation sitting right there in the editor.
-            return str(found.get('session_id') or session_id).lower(), session_id
+            # An OpenCode id is case-sensitive and is kept exactly as the store recorded it.
+            resolved = str(found.get('session_id') or session_id)
+            return (resolved if target_agent == config.AGENT_OPENCODE else resolved.lower(),
+                    session_id)
         try:
             named = discovery.find_session_by_name(target_agent, session_id)
         except (discovery.AmbiguousSessionName, discovery.UnprovenSessionName) as e:
@@ -2152,6 +2381,15 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     sender_agent = identity['agent']
     if caller_agent == config.AGENT_COPILOT and discovery.is_session_id(caller_session_id):
         sender_agent = caller_agent
+    if caller_agent == config.AGENT_OPENCODE and discovery.is_opencode_session_id(caller_session_id):
+        sender_agent = caller_agent
+
+    if (sender_agent == config.AGENT_OPENCODE and caller_session_id
+            and not discovery.is_opencode_session_id(caller_session_id)):
+        # the same strictness as Copilot's invalid SDK UUID: a malformed address is refused
+        # rather than answered with a guess
+        raise BridgeError('OpenCode caller metadata has an invalid session id '
+                          f'({caller_session_id!r}). Nothing was sent.')
 
     self_session_id = (_resolve_copilot_caller_session(caller_session_id)
                        if sender_agent == config.AGENT_COPILOT else
@@ -2206,7 +2444,7 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     # from the next message on, instead of waiting to see what appears.
     is_new_over_cli = is_new_session and not (target or {}).get('ui_shim')
     if is_new_over_cli and target_agent in PREASSIGNS_SESSION_ID:
-        target_id = str(uuid.uuid4())
+        target_id = _new_cli_session_id(target_agent)
         logger.info(f'send_message [new cli session]: {target_agent} {target_id}')
 
     record = registry.bump_conversation(conversation_id, sender_agent, target_agent)
@@ -2286,12 +2524,21 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     resolved_session_id = job.resolved_session_id or target_id
     warnings: List[str] = []
     if is_new_over_cli:
-        warnings.append(
-            'A NEW conversation was requested and no panel in this window could open one, so '
-            f'it is being started through the headless {target_agent} CLI. It is genuinely '
-            'fresh - no existing session was reused - but the editor panel will not show it '
-            'while it runs; it appears in the conversation list afterwards. Set '
-            'CROSS_AGENT_UI_HOOK=require to have this refused instead.')
+        if target_agent == config.AGENT_OPENCODE:
+            # `opencode run` is a client of the same service a TUI watches, so the turn is
+            # rendered live - there is no panel for it to miss
+            warnings.append(
+                'A NEW conversation was requested, so it is being started as a fresh OpenCode '
+                'session through `opencode run`. It is genuinely fresh - no existing session '
+                'was reused. An open TUI renders the exchange live; the session also appears '
+                'in the conversation list afterwards.')
+        else:
+            warnings.append(
+                'A NEW conversation was requested and no panel in this window could open one, so '
+                f'it is being started through the headless {target_agent} CLI. It is genuinely '
+                'fresh - no existing session was reused - but the editor panel will not show it '
+                'while it runs; it appears in the conversation list afterwards. Set '
+                'CROSS_AGENT_UI_HOOK=require to have this refused instead.')
     elif is_new_target:
         warnings.append(
             f'No existing {target_agent} session was reachable for {run_cwd}, so a NEW '

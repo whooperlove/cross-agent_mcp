@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 
-from . import bridge, caller, config, copilot, discovery, outbox, panel, registry, uihook
+from . import bridge, caller, config, copilot, discovery, opencode, outbox, panel, registry, uihook
 
 
 logger = logging.getLogger('cross_agent_mcp')
@@ -38,10 +38,11 @@ SERVER_INSTRUCTIONS = (
     'Bridge between the coding agents running in this editor. '
     '`send_to_codex` resumes the live Codex thread; `send_to_claude` resumes the live '
     'Claude Code session; `send_to_grok` resumes a Grok Build session; '
-    '`send_to_copilot` addresses an existing Copilot Agent Host session. Each keeps the '
-    'peer\'s existing conversation context. '
-    'Claude, Codex and Grok can create a fresh session when none exists. Copilot requires '
-    'an exact existing session and a live VS Code local endpoint. '
+    '`send_to_copilot` addresses an existing Copilot Agent Host session; '
+    '`send_to_opencode` resumes an OpenCode session through its background service. Each '
+    'keeps the peer\'s existing conversation context. '
+    'Claude, Codex, Grok and OpenCode can create a fresh session when none exists. Copilot '
+    'requires an exact existing session and a live VS Code local endpoint. '
     'Sending is asynchronous: the tool returns as soon as the message is queued and never '
     'carries the peer\'s answer. If this session is open in an editor panel when the peer '
     'answers, the answer arrives later as a separate message here; if it is not, no message '
@@ -126,6 +127,11 @@ def caller_session_from_meta(meta: Optional[Dict[str, Any]]) -> Optional[str]:
     if isinstance(conversation, str) and conversation.startswith(
             ('agent-host-copilotcli:/', 'copilotcli:/')):
         return copilot.normalize_session_id(conversation)
+    # OpenCode names the invoking session on every tool call; the sessions of a directory
+    # share one MCP server, so this is the exact address where a Codex thread id would be
+    opencode_id = meta.get('ai.opencode/sessionID')
+    if isinstance(opencode_id, str) and opencode_id:
+        return opencode_id
     return None
 
 
@@ -136,6 +142,8 @@ def caller_agent_from_meta(meta: Optional[Dict[str, Any]]) -> Optional[str]:
     if isinstance(conversation, str) and conversation.startswith(
             ('agent-host-copilotcli:/', 'copilotcli:/')) and caller_session_from_meta(meta):
         return config.AGENT_COPILOT
+    if isinstance(meta.get('ai.opencode/sessionID'), str):
+        return config.AGENT_OPENCODE
     return None
 
 
@@ -354,12 +362,67 @@ async def send_to_copilot(
 
 
 @server.tool(
-    name='list_agent_sessions',
-    title='List discoverable Claude, Codex, Grok and Copilot sessions',
+    name='send_to_opencode',
+    title='Send a message to an OpenCode session',
     description=(
-        'Show the Claude Code, Codex, Grok Build and Copilot Agent Host sessions the bridge can '
-        'reach, newest first, together with how long ago each was touched and whether it '
-        'counts as active.'
+        'Send a message to the OpenCode session the user is currently working in. The OpenCode '
+        'session keeps its full conversation context, and the exchange renders in its TUI when '
+        'one has the session open. If no active OpenCode session exists for this working '
+        'directory, a new one is created and reused for later calls. Use this to ask OpenCode '
+        'for a review, a second opinion, a verification pass, or to hand it a task. '
+        'ASYNCHRONOUS: this returns as soon as the message is queued and NEVER contains '
+        'OpenCode\'s answer. OpenCode answers on its own schedule - minutes is normal. When it '
+        'does, the answer is delivered back here as a separate message through the OpenCode '
+        'background service; if that service cannot be reached, the answer is not delivered '
+        'and you read it with bridge_status(delivery_id=...) - the receipt says which is '
+        'likely (return_panel_available_now). '
+        'So: send, tell the user it was sent, and continue. Do not wait for the answer, do '
+        'not poll for it, and never write what you think OpenCode will say.'
+    ),
+)
+async def send_to_opencode(
+    message: str,
+    session_id: Optional[str] = None,
+    new_session: bool = False,
+    scope: Optional[str] = None,
+    cwd: Optional[str] = None,
+    timeout: Optional[int] = None,
+    conversation_id: Optional[str] = None,
+    raw: bool = False,
+    allow_same_agent: bool = False,
+    ctx: Optional[Context] = None,
+) -> Dict[str, Any]:
+    """Args:
+    message: What to ask OpenCode. Be self-contained; OpenCode cannot see this conversation.
+    session_id: Target a specific OpenCode session - its id (ses_...), or the title shown by
+        `opencode session list`. Fails loudly rather than creating a new session when nothing
+        matches. Required under CROSS_AGENT_REQUIRE_EXPLICIT_TARGET unless new_session is set.
+    new_session: Force a brand new OpenCode session even when an active one exists.
+    scope: 'cwd' (default) = same directory or below, 'tree' = also parent directories,
+        'any' = every recorded session.
+    cwd: Working directory used for discovery and for a newly created session.
+    timeout: CLI inactivity limit in seconds; active output or transcript writes reset it.
+        It does not make this call wait, so a small value only aborts work that would have
+        finished - anything below the configured default is raised to it and the result
+        says so.
+    conversation_id: Continue an existing bridge conversation (shares the hop budget).
+    raw: Send the message verbatim, without the bridge envelope.
+    allow_same_agent: Allow an OpenCode session to message another OpenCode session.
+    """
+    return await _send(
+        config.AGENT_OPENCODE, ctx, message=message, session_id=session_id,
+        is_new_session=new_session, scope=scope, cwd=cwd, timeout=timeout,
+        conversation_id=conversation_id, is_raw=raw, allows_same_agent=allow_same_agent,
+    )
+
+
+@server.tool(
+    name='list_agent_sessions',
+    title='List discoverable Claude, Codex, Grok, Copilot and OpenCode sessions',
+    description=(
+        'Show the Claude Code, Codex, Grok Build, Copilot Agent Host and OpenCode sessions '
+        'the bridge can reach, newest first, together with how long ago each was touched '
+        'and whether it counts as active.'
     ),
 )
 async def list_agent_sessions(
@@ -369,7 +432,7 @@ async def list_agent_sessions(
     limit: int = 10,
 ) -> Dict[str, Any]:
     """Args:
-    agent: 'claude', 'codex', 'grok', 'copilot', 'both' (Claude and Codex) or 'all'.
+    agent: 'claude', 'codex', 'grok', 'copilot', 'opencode', 'both' (Claude and Codex) or 'all'.
     scope: 'cwd' (default), 'tree' or 'any'.
     cwd: Working directory to scope the lookup to.
     limit: Maximum number of sessions per agent.
@@ -485,12 +548,21 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
                    if uihook.is_enabled() else [])
         unreachable = (await _run_blocking(uihook.unreachable_shims, name)
                        if uihook.is_enabled() and name != config.AGENT_COPILOT else [])
-        panels[name] = {
+        entry = {
             'selected_session_id': sessions[0]['session_id'] if sessions else None,
             'open_sessions': [_describe_panel_session(s) for s in sessions],
             'other_window_sessions': [_describe_panel_session(s) for s in foreign],
             'unreachable_panels': [_describe_unreachable_panel(s) for s in unreachable],
         }
+        if name == config.AGENT_OPENCODE:
+            # OpenCode's live route is its background service, not a panel: it serves every
+            # session it holds, open TUI or not, and is what return traffic is queued through
+            info = (await _run_blocking(opencode.service_info)
+                    if uihook.is_enabled() else None)
+            entry['service'] = ({'reachable': True, 'pid': info.get('pid'),
+                                 'version': info.get('version')}
+                                if info else {'reachable': False})
+        panels[name] = entry
 
     return {
         'ok': True,
@@ -540,9 +612,11 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
             'codex_sandbox_for_new_sessions': config.CODEX_SANDBOX,
             'claude_permission_mode': config.CLAUDE_PERMISSION_MODE,
             'grok_permission_mode': config.GROK_PERMISSION_MODE,
+            'opencode_auto_approve': config.OPENCODE_AUTO,
             'claude_bin': config.CLAUDE_BIN,
             'codex_bin': config.CODEX_BIN,
             'grok_bin': config.GROK_BIN,
+            'opencode_bin': config.OPENCODE_BIN,
             'home_dir': config.HOME_DIR,
         },
         'inherited_chain': {
@@ -633,11 +707,13 @@ def run_check() -> int:
     print(f'  claude bin     : {shutil.which(config.CLAUDE_BIN) or "NOT FOUND: " + config.CLAUDE_BIN}')
     print(f'  codex bin      : {shutil.which(config.CODEX_BIN) or "NOT FOUND: " + config.CODEX_BIN}')
     print(f'  grok bin       : {shutil.which(config.GROK_BIN) or "NOT FOUND: " + config.GROK_BIN}')
+    print(f'  opencode bin   : {shutil.which(config.OPENCODE_BIN) or "NOT FOUND: " + config.OPENCODE_BIN}')
     print(f'  scope          : {scope} (active window {config.ACTIVE_WINDOW_MINUTES} min)')
     print(f'  max hops       : {config.MAX_HOPS}, timeout {config.SEND_TIMEOUT_SECONDS}s')
     print(f'  new codex sandbox      : {config.CODEX_SANDBOX}')
     print(f'  claude permission mode : {config.CLAUDE_PERMISSION_MODE or "(agent default)"}')
     print(f'  grok permission mode   : {config.GROK_PERMISSION_MODE or "(agent default)"}')
+    print(f'  opencode auto-approve  : {config.OPENCODE_AUTO or "(off: headless turns reject permission asks)"}')
     print(f'  state dir      : {config.HOME_DIR}')
 
     for agent in config.AGENTS:
