@@ -97,6 +97,15 @@ CODEX_SESSION_INDEX_PATH: str = CODEX_HOME_DIR + 'session_index.jsonl'
 GROK_HOME_DIR: str = os.path.expanduser(get_env_str('GROK_HOME', '~/.grok')) + '/'
 GROK_SESSIONS_DIR: str = GROK_HOME_DIR + 'sessions/'
 
+# OpenCode keeps every session in one SQLite database owned by its background service; the
+# bridge reads it read-only for discovery and never writes through the file. Writes - and the
+# live route back to a session - go through `opencode api`, which holds the service's own
+# credentials so the bridge never has to.
+OPENCODE_DATA_DIR: str = os.path.expanduser(get_env_str(
+    'CROSS_AGENT_OPENCODE_DATA_DIR',
+    (os.environ.get('XDG_DATA_HOME') or '~/.local/share').rstrip('/') + '/opencode')) + '/'
+OPENCODE_DB_PATH: str = get_env_str('CROSS_AGENT_OPENCODE_DB', OPENCODE_DATA_DIR + 'opencode.db')
+
 # Where the Grok VS Code extension keeps the names a human gives its conversations. Grok's own
 # summary.json never sees them - the extension stores them in the editor's key-value database -
 # so this is the only place "grok-mcp-test" exists. Read-only and optional: a missing or
@@ -149,6 +158,21 @@ CLAUDE_BIN: str = get_env_str('CROSS_AGENT_CLAUDE_BIN', 'claude')
 CODEX_BIN: str = get_env_str('CROSS_AGENT_CODEX_BIN', 'codex')
 GROK_BIN: str = get_env_str('CROSS_AGENT_GROK_BIN', _default_grok_bin())
 
+
+def _default_opencode_bin() -> str:
+    """`opencode` when the PATH has it, else where its installer puts it.
+
+    The same reason as Grok's fallback: an editor started from the Dock or a desktop launcher
+    does not read a shell profile, and `~/.opencode/bin` is only added to one.
+    """
+    installed = '~/.opencode/bin/opencode'
+    if shutil.which('opencode') is None and os.access(os.path.expanduser(installed), os.X_OK):
+        return os.path.expanduser(installed)
+    return 'opencode'
+
+
+OPENCODE_BIN: str = get_env_str('CROSS_AGENT_OPENCODE_BIN', _default_opencode_bin())
+
 # a session whose transcript has not been touched for longer than this is not "active"
 ACTIVE_WINDOW_MINUTES: int = get_env_int('CROSS_AGENT_ACTIVE_WINDOW_MIN', 240)
 
@@ -200,6 +224,12 @@ CLAUDE_MODEL: Optional[str] = get_env_optional('CROSS_AGENT_CLAUDE_MODEL')
 # cancels the first tool call that would need an approval nobody is there to give.
 GROK_PERMISSION_MODE: Optional[str] = get_env_optional('CROSS_AGENT_GROK_PERMISSION_MODE')
 GROK_MODEL: Optional[str] = get_env_optional('CROSS_AGENT_GROK_MODEL')
+# OpenCode's headless `run` auto-rejects a permission request nobody can answer and the model
+# carries on without that action - like Grok's cancelled tool call, but the turn survives.
+# `CROSS_AGENT_OPENCODE_AUTO=1` passes `--auto`, which approves everything not explicitly
+# denied: the same warning as Claude's bypassPermissions applies.
+OPENCODE_MODEL: Optional[str] = get_env_optional('CROSS_AGENT_OPENCODE_MODEL')
+OPENCODE_AUTO: bool = get_env_flag('CROSS_AGENT_OPENCODE_AUTO')
 
 # safety valve on how many rollout files a Codex scan opens; only the first line of each is
 # read, and the scan stops early once enough matching sessions are found
@@ -229,7 +259,8 @@ AGENT_CLAUDE: str = 'claude'
 AGENT_CODEX: str = 'codex'
 AGENT_GROK: str = 'grok'
 AGENT_COPILOT: str = 'copilot'
-AGENTS: tuple = (AGENT_CLAUDE, AGENT_CODEX, AGENT_GROK, AGENT_COPILOT)
+AGENT_OPENCODE: str = 'opencode'
+AGENTS: tuple = (AGENT_CLAUDE, AGENT_CODEX, AGENT_GROK, AGENT_COPILOT, AGENT_OPENCODE)
 
 
 # Everything the bridge writes is owner-only. The state tree names the sessions being
@@ -255,7 +286,8 @@ _is_repaired: bool = False
 _PROTECTED_EXACTLY = {os.path.realpath(p) for p in ('/', os.path.expanduser('~'))}
 _PROTECTED_TREES = {os.path.realpath(p) for p in (
     CLAUDE_HOME_DIR, CLAUDE_PROJECTS_DIR, CODEX_HOME_DIR, CODEX_SESSIONS_DIR,
-    GROK_HOME_DIR, GROK_SESSIONS_DIR, *COPILOT_HOST_DBS, *COPILOT_SESSION_DIRS,
+    GROK_HOME_DIR, GROK_SESSIONS_DIR, OPENCODE_DATA_DIR,
+    *COPILOT_HOST_DBS, *COPILOT_SESSION_DIRS,
     *COPILOT_SDK_SESSION_DIRS, *COPILOT_ENDPOINT_DIRS)}
 _PROTECTED_ROOTS = _PROTECTED_EXACTLY | _PROTECTED_TREES
 
@@ -458,6 +490,8 @@ CHILD_ENV_BRIDGE: tuple = (
     'CROSS_AGENT_CODEX_SANDBOX', 'CROSS_AGENT_CODEX_MODEL', 'CROSS_AGENT_CODEX_SCAN_LIMIT',
     'CROSS_AGENT_CLAUDE_PERMISSION_MODE', 'CROSS_AGENT_CLAUDE_MODEL',
     'CROSS_AGENT_GROK_PERMISSION_MODE', 'CROSS_AGENT_GROK_MODEL', 'CROSS_AGENT_GROK_NAMES_DB',
+    'CROSS_AGENT_OPENCODE_BIN', 'CROSS_AGENT_OPENCODE_DB', 'CROSS_AGENT_OPENCODE_DATA_DIR',
+    'CROSS_AGENT_OPENCODE_MODEL', 'CROSS_AGENT_OPENCODE_AUTO',
     'CROSS_AGENT_COPILOT_HOST_DB', 'CROSS_AGENT_COPILOT_SESSION_DIR',
     'CROSS_AGENT_COPILOT_SDK_SESSION_DIR', 'CROSS_AGENT_COPILOT_ENDPOINT_DIR',
     # so the opt-in survives another hop, rather than a grandchild losing it silently

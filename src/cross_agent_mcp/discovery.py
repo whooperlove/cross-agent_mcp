@@ -1,4 +1,4 @@
-"""Discover the currently active Claude Code, Codex and Grok Build sessions.
+"""Discover the currently active Claude Code, Codex, Grok Build and OpenCode sessions.
 
 Every product persists each session as a JSONL transcript, so "which session is the
 user talking to right now" reduces to "which transcript was written to most recently".
@@ -6,6 +6,9 @@ user talking to right now" reduces to "which transcript was written to most rece
   Claude Code : ~/.claude/projects/<slugified-cwd>/<session-uuid>.jsonl
   Codex       : ~/.codex/sessions/<YYYY>/<MM>/<DD>/rollout-<ts>-<uuid>.jsonl
   Grok Build  : ~/.grok/sessions/<percent-encoded-cwd>/<session-uuid>/{summary,updates}.json[l]
+
+OpenCode is the exception: one SQLite database holds every session, and it is read rather
+than tailed - see the OpenCode section below.
 """
 
 import datetime
@@ -499,6 +502,206 @@ def list_grok_sessions(scope: str, cwd: str, limit: int = 20,
     return sorted(sessions, key=_sort_key)
 
 
+# ----------------------------------------------------------------- OpenCode
+
+# OpenCode ids are `ses_` followed by base62-ish characters, and are case-sensitive where a
+# uuid is not: `ses_...jKsZ...` and its lowercase are different sessions to the store. Lookups
+# keep the case exactly as recorded; nothing lowercases an OpenCode id.
+OPENCODE_SESSION_ID_PATTERN = re.compile(r'ses_[A-Za-z0-9_-]+', re.ASCII)
+
+# how many messages of an OpenCode session the turn reader looks at, newest first
+OPENCODE_TURN_MESSAGES = 100
+
+
+def is_opencode_session_id(value: Any) -> bool:
+    """Whether `value` is shaped like an OpenCode session id (`ses_...`)."""
+    return isinstance(value, str) and OPENCODE_SESSION_ID_PATTERN.fullmatch(value) is not None
+
+
+def _opencode_connect() -> Optional[sqlite3.Connection]:
+    """A read-only connection to the session database, or None when there is nothing to read.
+
+    OpenCode owns this database and keeps it in WAL mode; a read-only connection of ours can
+    read it because the -shm sidecar is ours too. A database being checkpointed or a file that
+    does not exist yields None rather than an error: no OpenCode installation means no
+    OpenCode sessions, which is an answer, not a failure.
+    """
+    path = os.path.expanduser(config.OPENCODE_DB_PATH)
+    if not os.path.isfile(path):
+        return None
+    try:
+        return sqlite3.connect(pathlib.Path(path).as_uri() + '?mode=ro', uri=True, timeout=2)
+    except sqlite3.Error as e:
+        logger.debug(f'_opencode_connect [exception]: {path} {e}')
+        return None
+
+
+def _opencode_activity_path() -> Optional[str]:
+    """The file whose writes mean "some OpenCode session said something".
+
+    There is no per-session transcript: the database is every session. The write-ahead log is
+    the file that changes while the service writes, so it is what an inactivity timeout
+    watches; the main database file only changes at a checkpoint.
+    """
+    directory = os.path.dirname(os.path.expanduser(config.OPENCODE_DB_PATH))
+    for name in ('opencode.db-wal', 'opencode.db'):
+        candidate = os.path.join(directory, name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _opencode_row_to_session(row: Any) -> Dict[str, Any]:
+    """A `session_v2` row (id, directory, title, time_updated-ms) as a session dict."""
+    session_id, directory, title, updated_ms = row
+    info: Dict[str, Any] = {
+        'agent': config.AGENT_OPENCODE,
+        'session_id': session_id,
+        'cwd': directory,
+        'path': _opencode_activity_path(),
+        'origin': None,
+        # OpenCode titles its sessions itself, from the first message, unless a human or the
+        # bridge set one; nothing on disk tells the two apart. The title is still the name a
+        # human knows the session by - `opencode session list` shows it - so it is offered as
+        # the name, and the rule that refuses a name two sessions answer to covers the rest.
+        'title': str(title or ''),
+        'is_named': bool(title),
+    }
+    info.update(_describe_age(float(updated_ms) / 1000.0))
+    return info
+
+
+def list_opencode_sessions(scope: str, cwd: str, limit: int = 20,
+                           since_mtime: Optional[float] = None) -> List[Dict[str, Any]]:
+    """OpenCode sessions, newest first.
+
+    Subagent sessions (a `parent_id`) and archived ones are not listed: the parent's
+    conversation is the one to deliver into, and an archived session is retired. A scope
+    narrower than `any` is decided per row, so the query reads a wider window than `limit`
+    before filtering - otherwise sessions from other directories would consume the limit.
+    """
+    connection = _opencode_connect()
+    if connection is None:
+        return []
+    try:
+        since_ms = int(since_mtime * 1000) if since_mtime is not None else None
+        window = limit if scope == SCOPE_ANY else max(limit * 10, 200)
+        rows = connection.execute(
+            'SELECT id, directory, title, time_updated FROM session_v2 '
+            'WHERE parent_id IS NULL AND time_archived IS NULL '
+            'AND (? IS NULL OR time_updated >= ?) '
+            'ORDER BY time_updated DESC LIMIT ?',
+            (since_ms, since_ms, max(window, 1)),
+        ).fetchall()
+    except sqlite3.Error as e:
+        logger.debug(f'list_opencode_sessions [exception]: {e}')
+        return []
+    finally:
+        connection.close()
+
+    sessions: List[Dict[str, Any]] = []
+    for row in rows:
+        if len(sessions) >= limit:
+            break
+        info = _opencode_row_to_session(row)
+        relation = _cwd_relation(info.get('cwd'), cwd)
+        if not _is_in_scope(relation, scope):
+            continue
+        info['cwd_relation'] = relation
+        sessions.append(info)
+    return sorted(sessions, key=_sort_key)
+
+
+def _find_opencode_session(session_id: str) -> Optional[Dict[str, Any]]:
+    """Look up one OpenCode session by its exact id - including an archived one.
+
+    An exact id is an address someone chose deliberately, so retirement does not hide it; the
+    listing keeps excluding archived sessions, and activity checks say when one is stale.
+    """
+    connection = _opencode_connect()
+    if connection is None:
+        return None
+    try:
+        row = connection.execute(
+            'SELECT id, directory, title, time_updated FROM session_v2 WHERE id = ?',
+            (session_id,),
+        ).fetchone()
+    except sqlite3.Error as e:
+        logger.debug(f'_find_opencode_session [exception]: {e}')
+        return None
+    finally:
+        connection.close()
+    return _opencode_row_to_session(row) if row else None
+
+
+def _opencode_turns(session_id: str) -> Tuple[List[Dict[str, Any]], bool]:
+    """Completed turns of an OpenCode session, newest first, and whether one is still open.
+
+    An assistant message is finished when its record carries `time.completed`; the text is the
+    session's own text parts, joined in order. A turn in progress is the newest message being
+    an assistant without a completion time, or a user message nothing has answered yet.
+    """
+    connection = _opencode_connect()
+    if connection is None:
+        return [], False
+    try:
+        rows = connection.execute(
+            'SELECT id, type, data FROM session_message WHERE session_id = ? '
+            'ORDER BY seq DESC LIMIT ?',
+            (session_id, OPENCODE_TURN_MESSAGES),
+        ).fetchall()
+        if not rows:
+            return [], False
+        parts = connection.execute(
+            "SELECT message_id, ordinal, data FROM session_part WHERE session_id = ? "
+            "AND type = 'text' AND message_id IN "
+            '(SELECT id FROM session_message WHERE session_id = ? ORDER BY seq DESC LIMIT ?) '
+            'ORDER BY message_id, ordinal',
+            (session_id, session_id, OPENCODE_TURN_MESSAGES),
+        ).fetchall()
+    except sqlite3.Error as e:
+        logger.debug(f'_opencode_turns [exception]: {e}')
+        return [], False
+    finally:
+        connection.close()
+
+    texts: Dict[str, str] = {}
+    for message_id, _ordinal, data in parts:
+        try:
+            text = (json.loads(data) or {}).get('text') or ''
+        except ValueError:
+            text = ''
+        texts[message_id] = texts.get(message_id, '') + str(text)
+
+    turns: List[Dict[str, Any]] = []
+    is_working = False
+    for message_id, kind, data in rows:  # newest first
+        try:
+            record = json.loads(data) if data else {}
+        except ValueError:
+            record = {}
+        record = record if isinstance(record, dict) else {}
+
+        if kind == 'user':
+            # a prompt nothing has answered yet is a turn in progress - but only the newest
+            # message can be that, and everything below has an answer above it
+            if not turns and not is_working:
+                is_working = True
+            continue
+        if kind != 'assistant':
+            continue
+
+        completed = ((record.get('time') or {}).get('completed'))
+        if completed is None:
+            if not turns and not is_working:
+                is_working = True
+            continue
+        text = texts.get(message_id, '').strip()
+        if text:
+            turns.append({'text': text, 'written_at': float(completed) / 1000.0})
+    return turns, is_working
+
+
 # ------------------------------------------------------------------ shared
 
 def list_sessions(agent: str, scope: str, cwd: str, limit: int = 20,
@@ -515,6 +718,8 @@ def list_sessions(agent: str, scope: str, cwd: str, limit: int = 20,
     if agent == config.AGENT_COPILOT:
         from .copilot import list_copilot_sessions
         return list_copilot_sessions(scope, cwd, limit, since_mtime)
+    if agent == config.AGENT_OPENCODE:
+        return list_opencode_sessions(scope, cwd, limit, since_mtime)
     raise ValueError(f'unknown agent: {agent}')
 
 
@@ -522,13 +727,17 @@ def list_sessions(agent: str, scope: str, cwd: str, limit: int = 20,
 # The id is spliced into a glob below, so what counts as one is decided by its shape rather than
 # by whether a lookup happens to succeed: a `*` would otherwise match some other session's file
 # and be answered with that session, reported to the caller as the one they named.
+# OpenCode ids (`ses_...`) are a second shape, spliced into an API path instead of a glob, and
+# carry none of the characters a glob or a path would read specially.
 SESSION_ID_PATTERN = re.compile(
     r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.IGNORECASE | re.ASCII)
 
 
 def is_session_id(value: Any) -> bool:
-    """Whether `value` is shaped like a session id: a uuid, and nothing a glob would read."""
-    return isinstance(value, str) and SESSION_ID_PATTERN.fullmatch(value) is not None
+    """Whether `value` is shaped like a session id: a uuid or an OpenCode `ses_...` id."""
+    return (isinstance(value, str)
+            and (SESSION_ID_PATTERN.fullmatch(value) is not None
+                 or OPENCODE_SESSION_ID_PATTERN.fullmatch(value) is not None))
 
 
 def is_inside(path: str, root: str) -> bool:
@@ -558,6 +767,10 @@ def find_session(agent: str, session_id: str) -> Optional[Dict[str, Any]]:
     if agent == config.AGENT_COPILOT:
         from .copilot import find_copilot_session
         return find_copilot_session(session_id)
+    if agent == config.AGENT_OPENCODE:
+        # before the lowercase below: an OpenCode id is case-sensitive, and it is looked up in
+        # the database rather than through a glob
+        return _find_opencode_session(session_id) if is_opencode_session_id(session_id) else None
     if not is_session_id(session_id):
         return None
     session_id = session_id.lower()
@@ -1114,7 +1327,9 @@ def peer_progress(agent: str, session_id: str, after: Optional[float] = None,
     if not session:
         return None
 
-    if agent == config.AGENT_GROK:
+    if agent == config.AGENT_OPENCODE:
+        turns, is_working = _opencode_turns(session_id)
+    elif agent == config.AGENT_GROK:
         turns, is_working = _grok_turns(_tail_lines(session['path'], GROK_TAIL_BYTES))
     else:
         lines = _tail_lines(session['path'])

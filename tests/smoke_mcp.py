@@ -34,7 +34,10 @@ os.environ['CROSS_AGENT_COPILOT_SESSION_DIR'] = STATE_DIR + '/copilot/sessions'
 os.environ['CROSS_AGENT_COPILOT_SDK_SESSION_DIR'] = STATE_DIR + '/copilot/sdk'
 os.environ['CROSS_AGENT_COPILOT_ENDPOINT_DIR'] = STATE_DIR + '/copilot/endpoints'
 os.environ.pop('COPILOT_AGENT_SESSION_ID', None)
-for _empty in ('/claude/projects', '/codex/sessions', '/grok/sessions'):
+# the OpenCode session database belongs to the user's service; the smoke run reads none of it
+os.environ['CROSS_AGENT_OPENCODE_DB'] = STATE_DIR + '/opencode/opencode.db'
+os.environ['CROSS_AGENT_OPENCODE_BIN'] = STATE_DIR + '/no-such-opencode'
+for _empty in ('/claude/projects', '/codex/sessions', '/grok/sessions', '/opencode'):
     os.makedirs(STATE_DIR + _empty, exist_ok=True)
 
 from cross_agent_mcp import config, registry  # noqa: E402
@@ -152,6 +155,7 @@ async def main() -> int:
             print(f'[ok] tools/list -> {names}')
 
             expected = {'send_to_codex', 'send_to_claude', 'send_to_grok', 'send_to_copilot',
+                        'send_to_opencode',
                         'list_agent_sessions', 'bridge_status', 'pin_agent_session'}
             missing = expected - set(names)
             if missing:

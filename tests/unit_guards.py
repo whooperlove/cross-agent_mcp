@@ -32,6 +32,9 @@ os.environ['CROSS_AGENT_COPILOT_HOST_DB'] = STATE_ROOT + '/copilot/agent-host.db
 os.environ['CROSS_AGENT_COPILOT_SESSION_DIR'] = STATE_ROOT + '/copilot/sessions'
 os.environ['CROSS_AGENT_COPILOT_SDK_SESSION_DIR'] = STATE_ROOT + '/copilot/sdk'
 os.environ['CROSS_AGENT_COPILOT_ENDPOINT_DIR'] = STATE_ROOT + '/copilot/endpoints'
+# the OpenCode session database is the user's own, and a live service answers `opencode api`
+os.environ['CROSS_AGENT_OPENCODE_DB'] = STATE_ROOT + '/opencode/opencode.db'
+os.environ['CROSS_AGENT_OPENCODE_BIN'] = STATE_ROOT + '/no-such-opencode'
 
 # The bridge hands these to the turns it starts, and a suite run from inside such a turn - a
 # peer reviewing a branch through the bridge, say - inherits that conversation. The hop
@@ -7221,12 +7224,13 @@ def test_a_grok_process_is_recognised_as_the_caller() -> None:
 
 
 def test_every_agent_is_named_by_the_tool_that_reaches_it() -> None:
-    check('the bridge lists four agents',
-          set(config.AGENTS) == {'claude', 'codex', 'grok', 'copilot'},
+    check('the bridge lists five agents',
+          set(config.AGENTS) == {'claude', 'codex', 'grok', 'copilot', 'opencode'},
           str(config.AGENTS))
     check('each is reached by send_to_<agent>',
           [bridge.reach_tool(a) for a in config.AGENTS]
-          == ['send_to_claude', 'send_to_codex', 'send_to_grok', 'send_to_copilot'])
+          == ['send_to_claude', 'send_to_codex', 'send_to_grok', 'send_to_copilot',
+              'send_to_opencode'])
     check('and something that is not an agent is not given a tool name',
           bridge.reach_tool('unknown') == 'the cross-agent tool')
 
@@ -7256,9 +7260,9 @@ def test_every_agent_is_named_by_the_tool_that_reaches_it() -> None:
 
     check('a refused self-send names the tools that lead elsewhere, all of them',
           bridge._tools_reaching_others('grok')
-          == '`send_to_claude` or `send_to_codex` or `send_to_copilot`'
+          == '`send_to_claude` or `send_to_codex` or `send_to_copilot` or `send_to_opencode`'
           and bridge._tools_reaching_others('claude')
-          == '`send_to_codex` or `send_to_grok` or `send_to_copilot`',
+          == '`send_to_codex` or `send_to_grok` or `send_to_copilot` or `send_to_opencode`',
           bridge._tools_reaching_others('grok'))
 
 
@@ -8051,8 +8055,8 @@ def test_grok_is_treated_as_a_panel_of_one_conversation() -> None:
         check('while a Codex panel still is, as before', seen['create_new'] is True, str(seen))
     finally:
         (uihook.send, bridge._live_session_ids) = originals
-    check('a session the bridge chooses the id of is one Claude and Grok have',
-          set(bridge.PREASSIGNS_SESSION_ID) == {'claude', 'grok'})
+    check('a session the bridge chooses the id of is one Claude, Grok and OpenCode have',
+          set(bridge.PREASSIGNS_SESSION_ID) == {'claude', 'grok', 'opencode'})
 
 
 def test_a_cli_turn_that_ran_quickly_is_not_reported_as_undelivered() -> None:
@@ -9212,6 +9216,303 @@ def test_a_registration_written_by_the_pull_request_shim_is_not_taken_for_a_loca
         check('and a dead one of this machine is cleaned up as usual', not os.path.exists(gone))
 
 
+def _opencode_store(sessions, messages=(), parts=()) -> str:
+    """A synthetic OpenCode database: `sessions` are (id, parent, directory, title, updated-ms,
+    archived) rows, `messages` are (id, session, type, seq, data) and `parts` are
+    (message-id, session, ordinal, data)."""
+    import sqlite3
+
+    root = tempfile.mkdtemp(prefix='cross-agent-opencode-')
+    path = root + '/opencode.db'
+    connection = sqlite3.connect(path)
+    connection.executescript(
+        'CREATE TABLE session_v2 (id text PRIMARY KEY, parent_id text, directory text, '
+        'title text, time_created integer NOT NULL, time_updated integer NOT NULL, '
+        'time_archived integer);'
+        'CREATE TABLE session_message (id text PRIMARY KEY, session_id text NOT NULL, '
+        'type text NOT NULL, seq integer NOT NULL, time_created integer NOT NULL, '
+        'time_updated integer NOT NULL, data text NOT NULL);'
+        'CREATE TABLE session_part (message_id text NOT NULL, session_id text NOT NULL, '
+        'ordinal integer NOT NULL, type text NOT NULL, time_created integer NOT NULL, '
+        'time_updated integer NOT NULL, data text NOT NULL, '
+        'PRIMARY KEY(message_id, ordinal));')
+    connection.executemany('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)', sessions)
+    connection.executemany('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)', messages)
+    connection.executemany('INSERT INTO session_part VALUES (?,?,?,?,?,?)', parts)
+    connection.commit()
+    connection.close()
+    return path
+
+
+def test_opencode_sessions_come_from_the_service_database() -> None:
+    original = config.OPENCODE_DB_PATH
+    now_ms = int(time.time() * 1000)
+    path = _opencode_store(
+        sessions=[
+            # id, parent, directory, title, updated, archived
+            ('ses_MainKsZ046pI3', None, '/work/project', 'the review session', now_ms, None),
+            ('ses_SubAgent00001', 'ses_MainKsZ046pI3', '/work/project', 'a subagent', now_ms, None),
+            ('ses_OldArchived02', None, '/work/project', 'retired', now_ms, now_ms),
+            ('ses_OtherDir00003', None, '/work/other', 'another directory', now_ms - 5_000, None),
+        ],
+        messages=[
+            ('msg_1', 'ses_MainKsZ046pI3', 'user', 1, now_ms, now_ms,
+             json.dumps({'time': {'created': now_ms}, 'text': 'please review'})),
+            ('msg_2', 'ses_MainKsZ046pI3', 'assistant', 2, now_ms, now_ms,
+             json.dumps({'time': {'created': now_ms, 'completed': now_ms + 100}})),
+        ],
+        parts=[
+            ('msg_2', 'ses_MainKsZ046pI3', 0, 'text', now_ms, now_ms,
+             json.dumps({'type': 'text', 'text': 'the review looks good'})),
+        ])
+    config.OPENCODE_DB_PATH = path
+    try:
+        listed = discovery.list_opencode_sessions('any', '/work/project', limit=10)
+        check('an OpenCode listing names the sessions the service holds',
+              [s['session_id'] for s in listed]
+              == ['ses_MainKsZ046pI3', 'ses_OtherDir00003'], str(listed))
+        check('a subagent session is its parent\'s business, not a target',
+              all(s['session_id'] != 'ses_SubAgent00001' for s in listed))
+        check('and an archived session stays retired',
+              all(s['session_id'] != 'ses_OldArchived02' for s in listed))
+        check('a directory scope keeps only its own',
+              [s['session_id'] for s in discovery.list_opencode_sessions('cwd', '/work/project')]
+              == ['ses_MainKsZ046pI3'])
+
+        found = discovery.find_session('opencode', 'ses_MainKsZ046pI3')
+        check('an exact id finds its session, case and all',
+              found and found['title'] == 'the review session', str(found))
+        check('and an id in the wrong case finds nothing, not a near match',
+              discovery.find_session('opencode', 'ses_mainksz046pi3') is None)
+        check('a ses_ id counts as an id where a uuid would',
+              discovery.is_session_id('ses_MainKsZ046pI3')
+              and not discovery.is_session_id('ses_../etc'))
+        check('an OpenCode id is recognised as its own shape',
+              discovery.is_opencode_session_id('ses_abc-123')
+              and not discovery.is_opencode_session_id('0f8fad5b-d9cb-469f-a165-70867728950e'))
+
+        turns, is_working = discovery._opencode_turns('ses_MainKsZ046pI3')
+        check('a completed assistant message is a turn, its text parts joined',
+              turns and turns[0]['text'] == 'the review looks good'
+              and turns[0]['written_at'] == (now_ms + 100) / 1000.0, str(turns))
+        check('a session whose newest message is unanswered is working',
+              discovery._opencode_turns('ses_OtherDir00003')[1] is False)
+
+        progress = discovery.peer_progress('opencode', 'ses_MainKsZ046pI3')
+        check('peer progress reads the answer from the database',
+              progress and progress['answer'] == 'the review looks good', str(progress))
+    finally:
+        config.OPENCODE_DB_PATH = original
+        shutil.rmtree(os.path.dirname(path), ignore_errors=True)
+
+    # a newest message with no answer yet: the session is mid-turn
+    open_now = _opencode_store(
+        sessions=[('ses_WaitingOnAns', None, '/w', None, now_ms, None)],
+        messages=[
+            ('msg_9', 'ses_WaitingOnAns', 'user', 1, now_ms, now_ms,
+             json.dumps({'time': {'created': now_ms}, 'text': 'go'})),
+            ('msg_10', 'ses_WaitingOnAns', 'assistant', 2, now_ms, now_ms,
+             json.dumps({'time': {'created': now_ms}})),
+        ])
+    config.OPENCODE_DB_PATH = open_now
+    try:
+        turns, is_working = discovery._opencode_turns('ses_WaitingOnAns')
+        check('an assistant message without a completion time is a turn still open',
+              is_working and not turns, str(turns))
+    finally:
+        config.OPENCODE_DB_PATH = original
+        shutil.rmtree(os.path.dirname(open_now), ignore_errors=True)
+
+    check('no database means no sessions, not an error',
+          discovery.list_opencode_sessions('any', '/w') == []
+          and discovery.find_session('opencode', 'ses_NoneAnywhere') is None)
+
+
+def test_the_opencode_run_parser_takes_the_last_message_that_spoke() -> None:
+    original = (bridge._run_cli, opencode.active_session_ids)
+    stdin_seen = []
+
+    def fake_run_cli(command, cwd, env, timeout, stdin_text=None):
+        stdin_seen.append(stdin_text)
+        return __import__('subprocess').CompletedProcess(
+            command, 0,
+            stdout='\n'.join([
+                json.dumps({'type': 'step_start', 'timestamp': 1, 'sessionID': 'ses_PeerI3uQQB'}),
+                json.dumps({'type': 'text', 'timestamp': 2, 'sessionID': 'ses_PeerI3uQQB',
+                            'part': {'messageID': 'msg_1', 'type': 'text', 'text': 'let me check '}}),
+                json.dumps({'type': 'text', 'timestamp': 3, 'sessionID': 'ses_PeerI3uQQB',
+                            'part': {'messageID': 'msg_1', 'type': 'text', 'text': 'the file'}}),
+                json.dumps({'type': 'tool_use', 'timestamp': 4, 'sessionID': 'ses_PeerI3uQQB',
+                            'part': {'messageID': 'msg_1', 'type': 'tool', 'id': 't1'}}),
+                json.dumps({'type': 'text', 'timestamp': 5, 'sessionID': 'ses_PeerI3uQQB',
+                            'part': {'messageID': 'msg_2', 'type': 'text', 'text': 'the answer is 42'}}),
+            ]),
+            stderr='')
+
+    bridge._run_cli = fake_run_cli
+    opencode.active_session_ids = lambda: set()
+    try:
+        result = bridge._call_opencode('what is the answer?', 'ses_PeerI3uQQB', '/w', {}, 30)
+        check('the reply is the last assistant message that said anything',
+              result['reply'] == 'the answer is 42', str(result))
+        check('narration between tool calls is not handed back as the answer',
+              'let me check' not in result['reply'])
+        check('the session id comes from the events the run announced',
+              result['session_id'] == 'ses_PeerI3uQQB')
+        check('and the message travelled on stdin, not as an argument',
+              stdin_seen == ['what is the answer?'], str(stdin_seen))
+        check('a resumed session is not a new one', result['is_new_session'] is False)
+
+        fresh = bridge._call_opencode('a message beginning with --flags', None, '/w', {}, 30)
+        check('a fresh session gets an id the bridge chose, shaped like OpenCode\'s own',
+              discovery.is_opencode_session_id(fresh['session_id']), str(fresh))
+    finally:
+        bridge._run_cli, opencode.active_session_ids = original
+
+    opencode.active_session_ids = lambda: {'ses_PeerI3uQQB'}
+    try:
+        try:
+            bridge._call_opencode('hi', 'ses_PeerI3uQQB', '/w', {}, 30)
+            check('a session mid-turn is refused rather than steered into', False)
+        except outbox.PeerBusyError:
+            check('a session mid-turn is refused rather than steered into', True)
+    finally:
+        opencode.active_session_ids = original
+
+    def failing_run_cli(command, cwd, env, timeout, stdin_text=None):
+        return __import__('subprocess').CompletedProcess(
+            command, 1,
+            stdout=json.dumps({'type': 'error', 'timestamp': 1, 'sessionID': 's',
+                               'error': {'type': 'unknown', 'message': 'boom'}}),
+            stderr='')
+
+    bridge._run_cli = failing_run_cli
+    try:
+        try:
+            bridge._call_opencode('hi', 'ses_PeerI3uQQB', '/w', {}, 30)
+            check('a run that only reported an error is a failed delivery', False)
+        except bridge.BridgeError as e:
+            check('a run that only reported an error is a failed delivery', 'boom' in str(e))
+    finally:
+        bridge._run_cli = original
+
+
+def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
+    check('an error body is the service answering no',
+          opencode._parse_cli_reply(
+              '{"_tag":"SessionNotFoundError","sessionID":"x","message":"Session not found: x"}\n'
+              'HTTP 404 Not Found\n'
+          ).get('api_error') == 'Session not found: x')
+    check('a healthy body is passed through',
+          opencode._parse_cli_reply('{"version":"2.4.6","pid":1}').get('version') == '2.4.6')
+    try:
+        opencode._parse_cli_reply('HTTP 500 Internal Server Error')
+        check('output with no JSON in it is not mistaken for a reply', False)
+    except opencode.NotAServiceReply:
+        check('output with no JSON in it is not mistaken for a reply', True)
+
+
+def test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused() -> None:
+    """A Codex thread accepts one writer. A resume into a thread a TUI holds is refused
+    with a thread-store conflict - the same second-writer situation the panel shims exist
+    to avoid, in a terminal where no shim can be installed. The daemon's queue is the way
+    in: the message is handed to the writer that is already there, and the answer is read
+    from the rollout when its turn ends."""
+    original = (bridge._run_cli, bridge._transcript_answer)
+    import subprocess as subprocess_module
+
+    queued_commands = []
+    accepted = []
+
+    def fake_run_cli(command, cwd, env, timeout, stdin_text=None):
+        return subprocess_module.CompletedProcess(
+            command, 1,
+            stdout='',
+            stderr='Error: thread/resume: thread/resume failed: thread sid-held '
+                   'already has an active writer (code -32600)')
+
+    def fake_subprocess_run(command, **kwargs):
+        queued_commands.append(command)
+        return subprocess_module.CompletedProcess(
+            command, 0, stdout=f'Queued message q1 for thread sid-held.\n', stderr='')
+
+    def fake_transcript_answer(agent, session_id, after, token):
+        return f'the answer, ending with {token}'
+
+    bridge._run_cli = fake_run_cli
+    bridge._transcript_answer = fake_transcript_answer
+    real_run = subprocess_module.run
+    subprocess_module.run = fake_subprocess_run
+    try:
+        result = bridge._call_codex(
+            'a message that starts with --dash', 'sid-held', '/w', {}, 30,
+            on_accepted=lambda response: accepted.append(response),
+            wants_result=True, request_token='req_1_aaaaaa', patience=5)
+
+        check('a refused resume is queued through the daemon instead',
+              queued_commands and queued_commands[0][:2] == ['codex', 'queue'], str(queued_commands))
+        check('and the message rides as --message=, so a leading dash is not a flag',
+              any(str(arg).startswith('--message=a message that starts with --dash')
+                  for arg in queued_commands[0]), str(queued_commands[0]))
+        check('the thread is named by id',
+              '--thread=sid-held' in queued_commands[0], str(queued_commands[0]))
+        check('the queue taking the message counts as the peer having it',
+              accepted == [{'sessionId': 'sid-held'}], str(accepted))
+        check('the answer is the turn the TUI wrote, read from the rollout',
+              result['reply'] == 'the answer, ending with req_1_aaaaaa'
+              and result['is_reply_confirmed_by_transcript'] is True, str(result))
+    finally:
+        subprocess_module.run = real_run
+
+    # a queue that refuses is a failed delivery, not a silent one
+    def failing_subprocess_run(command, **kwargs):
+        return subprocess_module.CompletedProcess(
+            command, 1, stdout='', stderr='Error: thread not found: sid-held')
+
+    subprocess_module.run = failing_subprocess_run
+    try:
+        try:
+            bridge._call_codex('hi', 'sid-held', '/w', {}, 30)
+            check('a queue refusal fails the delivery saying so', False)
+        except bridge.BridgeError as e:
+            check('a queue refusal fails the delivery saying so',
+                  'thread not found' in str(e) and 'sid-held' in str(e))
+    finally:
+        subprocess_module.run = real_run
+
+    # a new session never reaches the fallback: no conflict can name a thread it just made
+    subprocess_module.run = fake_subprocess_run
+    queued_before = len(queued_commands)
+    try:
+        bridge._run_cli = lambda command, cwd, env, timeout, stdin_text=None: (
+            subprocess_module.CompletedProcess(
+                command, 1, stdout='', stderr='already has an active writer'))
+        try:
+            bridge._call_codex('hi', None, '/w', {}, 30, is_new_session=True)
+            check('a new session does not queue into a held thread', False)
+        except bridge.BridgeError:
+            check('a new session does not queue into a held thread',
+                  len(queued_commands) == queued_before)
+    finally:
+        bridge._run_cli, bridge._transcript_answer = original
+        subprocess_module.run = real_run
+
+
+def test_opencode_metadata_names_the_calling_session() -> None:
+    meta = {'ai.opencode/sessionID': 'ses_CallersOwnSession'}
+    check('the session the caller declared about itself is the reply address',
+          server.caller_session_from_meta(meta) == 'ses_CallersOwnSession')
+    check('and it names the agent that declared it',
+          server.caller_agent_from_meta(meta) == config.AGENT_OPENCODE)
+    check('a Codex thread id still outranks everything else',
+          server.caller_session_from_meta(
+              {'x-codex-turn-metadata': {'thread_id': 'thr-1'},
+               'ai.opencode/sessionID': 'ses_X'}) == 'thr-1')
+    check('a caller that said nothing about itself gets nothing',
+          server.caller_session_from_meta({'unrelated': 1}) is None
+          and server.caller_agent_from_meta({'unrelated': 1}) is None)
+
+
 def run_all() -> None:
     test_the_codex_launcher_uses_extension_discovery()
     test_the_suite_writes_nowhere_near_the_real_bridge()
@@ -9443,6 +9744,11 @@ def run_all() -> None:
     test_a_full_accept_queue_is_not_taken_for_a_dead_listener()
     test_a_connection_is_closed_whatever_the_request_was()
     test_a_registration_written_by_the_pull_request_shim_is_not_taken_for_a_local_one()
+    test_opencode_sessions_come_from_the_service_database()
+    test_the_opencode_run_parser_takes_the_last_message_that_spoke()
+    test_an_opencode_api_reply_is_read_for_what_it_is()
+    test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused()
+    test_opencode_metadata_names_the_calling_session()
 
 if __name__ == '__main__':
     # The delivery directory used to be redirected here on its own, because finished jobs left
