@@ -4,6 +4,7 @@
 """
 
 import contextlib
+import datetime
 import errno
 import json
 import os
@@ -9589,6 +9590,280 @@ def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
         subprocess_module.run = real_run
 
 
+def test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused() -> None:
+    """A Codex thread accepts one writer. A resume into a thread a TUI holds is refused
+    with a thread-store conflict - the same second-writer situation the panel shims exist
+    to avoid, in a terminal where no shim can be installed. The daemon's queue is the way
+    in: the message is handed to the writer that is already there, and the answer is read
+    from the rollout when its turn ends."""
+    original = (bridge._run_cli, bridge._transcript_answer)
+    import subprocess as subprocess_module
+
+    queued_commands = []
+    accepted = []
+
+    def fake_run_cli(command, cwd, env, timeout, stdin_text=None):
+        return subprocess_module.CompletedProcess(
+            command, 1,
+            stdout='',
+            stderr='Error: thread/resume: thread/resume failed: thread sid-held '
+                   'already has an active writer (code -32600)')
+
+    def fake_subprocess_run(command, **kwargs):
+        queued_commands.append(command)
+        return subprocess_module.CompletedProcess(
+            command, 0, stdout=f'Queued message q1 for thread sid-held.\n', stderr='')
+
+    def fake_transcript_answer(agent, session_id, after, token):
+        return f'the answer, ending with {token}'
+
+    bridge._run_cli = fake_run_cli
+    bridge._transcript_answer = fake_transcript_answer
+    real_run = subprocess_module.run
+    subprocess_module.run = fake_subprocess_run
+    try:
+        result = bridge._call_codex(
+            'a message that starts with --dash', 'sid-held', '/w', {}, 30,
+            on_accepted=lambda response: accepted.append(response),
+            wants_result=True, request_token='req_1_aaaaaa', patience=5)
+
+        check('a refused resume is queued through the daemon instead',
+              queued_commands and queued_commands[0][:2] == ['codex', 'queue'], str(queued_commands))
+        check('and the message rides as --message=, so a leading dash is not a flag',
+              any(str(arg).startswith('--message=a message that starts with --dash')
+                  for arg in queued_commands[0]), str(queued_commands[0]))
+        check('the thread is named by id',
+              '--thread=sid-held' in queued_commands[0], str(queued_commands[0]))
+        check('the queue taking the message counts as the peer having it',
+              accepted == [{'sessionId': 'sid-held'}], str(accepted))
+        check('the answer is the turn the TUI wrote, read from the rollout',
+              result['reply'] == 'the answer, ending with req_1_aaaaaa'
+              and result['is_reply_confirmed_by_transcript'] is True, str(result))
+    finally:
+        subprocess_module.run = real_run
+
+    # a queue that refuses is a failed delivery, not a silent one
+    def failing_subprocess_run(command, **kwargs):
+        return subprocess_module.CompletedProcess(
+            command, 1, stdout='', stderr='Error: thread not found: sid-held')
+
+    subprocess_module.run = failing_subprocess_run
+    try:
+        try:
+            bridge._call_codex('hi', 'sid-held', '/w', {}, 30)
+            check('a queue refusal is never-landed, so a resend is safe', False)
+        except outbox.NotDeliveredError as e:
+            check('a queue refusal is never-landed, so a resend is safe',
+                  'thread not found' in str(e) and 'sid-held' in str(e))
+    finally:
+        subprocess_module.run = real_run
+
+    # a thread nobody holds the writer for records the queued message and never runs it:
+    # the watch ends on that state standing, instead of squatting on the busy lock
+    def orphan_rollout():
+        with tempfile.TemporaryDirectory(prefix='codex-orphan-') as store:
+            orphan_id = '12345678-1234-1234-1234-123456789012'
+            rollout = store + '/2026/12/14'
+            os.makedirs(rollout)
+            path = rollout + f'/rollout-2026-12-14T00-00-00-{orphan_id}.jsonl'
+            now = time.time()
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(json.dumps({'type': 'session_meta', 'payload': {
+                    'session_id': orphan_id, 'cwd': '/w', 'originator': 'codex_cli',
+                    'thread_source': 'user'}}) + '\n')
+                iso = lambda age: datetime.datetime.fromtimestamp(
+                    now - age).isoformat()  # a Codex rollout stamps entries ISO 8601
+
+                def record(age, kind, payload):
+                    f.write(json.dumps({'timestamp': iso(age), 'type': kind,
+                                        'payload': payload}) + '\n')
+
+                # the review's sequence, read from a 0.177.4 rollout after a codex exec
+                # the bridge did not start: the message lands inside a turn that aborts
+                # with no answer after it (0.159.2 leaves the same shape)
+                record(70, 'event_msg', {'type': 'task_started'})
+                record(40, 'response_item', {
+                    'role': 'user', 'type': 'message',
+                    'content': [{'type': 'input_text', 'text': 'hi, req_3_ccccc inside'}]})
+                record(38, 'event_msg', {'type': 'item_completed',
+                                         'item': {'type': 'UserMessage'}})
+                record(36, 'response_item', {
+                    'role': 'user', 'type': 'message',
+                    'content': [{'type': 'input_text', 'text': 'no token here'}]})
+                record(30, 'event_msg', {'type': 'turn_aborted'})
+            original_dir = config.CODEX_SESSIONS_DIR
+            config.CODEX_SESSIONS_DIR = store + '/'
+            try:
+                answerable = discovery.codex_unpicked_up_message(orphan_id, now - 60,
+                                                                 'req_3_ccccc')
+                check('the probe reads the aborted turn and settles at the abort',
+                      answerable is not None and abs(answerable - (now - 30)) < 2,
+                      str(answerable))
+                with open(path, 'a', encoding='utf-8') as f:
+                    # answer content after the message: the turn answered something, and
+                    # the unmatched-turn machinery owns deciding what
+                    f.write(json.dumps({'timestamp': iso(10), 'type': 'event_msg',
+                                        'payload': {'type': 'task_complete',
+                                                    'last_agent_message': 'an answer'}}) + '\n')
+                check('a completed turn after the message means it was taken',
+                      discovery.codex_unpicked_up_message(orphan_id, now - 60,
+                                                          'req_3_ccccc') is None)
+                with open(path, 'a', encoding='utf-8') as f:
+                    f.write(json.dumps({'timestamp': iso(5), 'type': 'response_item',
+                                        'payload': {'role': 'assistant', 'type': 'message',
+                                                    'content': [{'type': 'output_text',
+                                                                 'text': 'partial narration'}]}}) + '\n')
+                check('and so does assistant output, without any completion event',
+                      discovery.codex_unpicked_up_message(orphan_id, now - 60,
+                                                          'req_3_ccccc') is None)
+            finally:
+                config.CODEX_SESSIONS_DIR = original_dir
+
+            # a turn the daemon just started over the message: the same records as the
+            # settled case, minus the abort, with nothing more until the model's first
+            # output - which a slow provider can take past the grace to write. Only a
+            # closed turn settles the probe; this keeps the watch going to the deadline.
+            with tempfile.TemporaryDirectory(prefix='codex-open-') as store3:
+                open_id = '24681012-1357-1357-1357-246810121357'
+                day = store3 + '/2026/12/14'
+                os.makedirs(day)
+                open_path = day + f'/rollout-2026-12-14T00-00-00-{open_id}.jsonl'
+                with open(open_path, 'w', encoding='utf-8') as f:
+                    f.write(json.dumps({'type': 'session_meta', 'payload': {
+                        'session_id': open_id, 'cwd': '/w', 'originator': 'codex_cli',
+                        'thread_source': 'user'}}) + '\n')
+                    f.write(json.dumps({'timestamp': iso(40), 'type': 'event_msg',
+                                        'payload': {'type': 'task_started'}}) + '\n')
+                    f.write(json.dumps({'timestamp': iso(39), 'type': 'turn_context',
+                                        'payload': {'cwd': '/w'}}) + '\n')
+                    f.write(json.dumps({'timestamp': iso(38), 'type': 'response_item',
+                                        'payload': {'role': 'user', 'type': 'message',
+                                                    'content': [{'type': 'input_text',
+                                                                 'text': 'req_3_ccccc taken up'}]}}) + '\n')
+                    f.write(json.dumps({'timestamp': iso(37), 'type': 'event_msg',
+                                        'payload': {'type': 'item_completed',
+                                                    'item': {'type': 'UserMessage'}}}) + '\n')
+                config.CODEX_SESSIONS_DIR = store3 + '/'
+                try:
+                    check('a turn still open over the message keeps the watch going',
+                          discovery.codex_unpicked_up_message(open_id, now - 60,
+                                                              'req_3_ccccc') is None)
+                finally:
+                    config.CODEX_SESSIONS_DIR = original_dir
+
+            # a rollout old enough to leave the message as the newest record, with no
+            # turn around it at all: indistinguishable from an open turn that has not
+            # written its first output, so it keeps the watch going to the deadline
+            with tempfile.TemporaryDirectory(prefix='codex-orphan2-') as store2:
+                bare_id = '87654321-4321-4321-4321-210987654321'
+                day = store2 + '/2026/12/14'
+                os.makedirs(day)
+                bare = day + f'/rollout-2026-12-14T00-00-00-{bare_id}.jsonl'
+                with open(bare, 'w', encoding='utf-8') as f:
+                    f.write(json.dumps({'type': 'session_meta', 'payload': {
+                        'session_id': bare_id, 'cwd': '/w', 'originator': 'codex_cli',
+                        'thread_source': 'user'}}) + '\n')
+                    f.write(json.dumps({'timestamp': iso(25), 'type': 'response_item',
+                                        'payload': {'role': 'user', 'type': 'message',
+                                                    'content': [{'type': 'input_text',
+                                                                 'text': 'req_3_ccccc alone'}]}}) + '\n')
+                config.CODEX_SESSIONS_DIR = store2 + '/'
+                try:
+                    check('a bare recorded message is not settled either: only a closed turn is',
+                          discovery.codex_unpicked_up_message(bare_id, now - 60,
+                                                              'req_3_ccccc') is None)
+                finally:
+                    config.CODEX_SESSIONS_DIR = original_dir
+
+    orphan_rollout()
+
+    subprocess_module.run = fake_subprocess_run
+    try:
+        real_probe = bridge.discovery.codex_unpicked_up_message
+        real_answer = bridge._transcript_answer
+        bridge._transcript_answer = lambda *a, **kw: None
+        bridge.discovery.codex_unpicked_up_message = (
+            lambda sid, after, token: time.time() - 120)
+        try:
+            bridge._call_codex('hi', 'sid-held', '/w', {}, 30,
+                               wants_result=True, request_token='req_3_ccccc', patience=5)
+            check('an orphaned message ends the watch with what happened to it', False)
+        except bridge.BridgeError as e:
+            check('an orphaned message ends the watch with what happened to it',
+                  'no writer has taken it' in str(e) and 'history' in str(e))
+        bridge.discovery.codex_unpicked_up_message = real_probe
+    finally:
+        bridge._transcript_answer = real_answer
+        subprocess_module.run = real_run
+
+    # a new session never reaches the fallback: no conflict can name a thread it just made
+    subprocess_module.run = fake_subprocess_run
+    queued_before = len(queued_commands)
+    try:
+        bridge._run_cli = lambda command, cwd, env, timeout, stdin_text=None: (
+            subprocess_module.CompletedProcess(
+                command, 1, stdout='', stderr='already has an active writer'))
+        try:
+            bridge._call_codex('hi', None, '/w', {}, 30, is_new_session=True)
+            check('a new session does not queue into a held thread', False)
+        except bridge.BridgeError:
+            check('a new session does not queue into a held thread',
+                  len(queued_commands) == queued_before)
+    finally:
+        bridge._run_cli, bridge._transcript_answer = original
+        subprocess_module.run = real_run
+
+    # a resume that merely *printed* the phrase must not be taken for a refused one: the
+    # peer's own output reaches stdout, so the recognition demands a failed CLI, the
+    # complaint on stderr, and no event of any kind
+    subprocess_module.run = fake_subprocess_run
+    queued_before = len(queued_commands)
+    try:
+        bridge._run_cli = lambda command, cwd, env, timeout, stdin_text=None: (
+            subprocess_module.CompletedProcess(
+                command, 0,
+                stdout=json.dumps({'type': 'item.completed', 'thread_id': 'sid-held',
+                                   'item': {'type': 'agent_message',
+                                            'text': 'already has an active writer'}}),
+                stderr='already has an active writer'))
+        result = bridge._call_codex('hi', 'sid-held', '/w', {}, 30)
+        check('a successful resume that echoed the phrase is its answer, not a refusal',
+              result['reply'] == 'already has an active writer'
+              and len(queued_commands) == queued_before, str(result))
+
+        bridge._run_cli = lambda command, cwd, env, timeout, stdin_text=None: (
+            subprocess_module.CompletedProcess(
+                command, 1, stdout='the phrase already has an active writer, said the peer',
+                stderr=''))
+        try:
+            bridge._call_codex('hi', 'sid-held', '/w', {}, 30)
+            check('a failed resume with the phrase only on stdout is not a refusal either',
+                  False)
+        except bridge.BridgeError as e:
+            check('a failed resume with the phrase only on stdout is not a refusal either',
+                  len(queued_commands) == queued_before and 'no agent message' in str(e))
+    finally:
+        bridge._run_cli, bridge._transcript_answer = original
+        subprocess_module.run = real_run
+
+    # the watch for the queued turn is bounded: no shim reports the turn ended, so a token
+    # nothing ever echoed must not hold the session's busy lock forever
+    subprocess_module.run = fake_subprocess_run
+    try:
+        bridge._run_cli = fake_run_cli
+        bridge._transcript_answer = lambda *a, **kw: None
+        try:
+            bridge._call_codex('hi', 'sid-held', '/w', {}, 30,
+                               wants_result=True, request_token='req_2_bbbbbb', patience=0)
+            check('a queued turn that never answers ends the watch, not the patience', False)
+        except bridge.BridgeError as e:
+            check('a queued turn that never answers ends the watch, not the patience',
+                  'waited' in str(e) and 'bridge_status' in str(e))
+    finally:
+        bridge._run_cli, bridge._transcript_answer = original
+        subprocess_module.run = real_run
+
+
 def test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole() -> None:
     """`_run_cli` hands a stdin message over from a thread of its own. communicate(input=)
     re-registers stdin for writing only while there is input left, so after a timeout
@@ -10047,6 +10322,7 @@ def run_all() -> None:
     test_opencode_sessions_come_from_the_service_database()
     test_the_opencode_run_parser_takes_the_last_message_that_spoke()
     test_an_opencode_api_reply_is_read_for_what_it_is()
+    test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused()
     test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole()
     test_opencode_metadata_names_the_calling_session()
     test_a_notice_to_an_opencode_sender_is_admitted_without_running_a_turn()

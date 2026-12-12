@@ -1139,6 +1139,129 @@ def _call_claude(message: str, session_id: Optional[str], cwd: str, env: Dict[st
     }
 
 
+# A Codex thread accepts one writer. When the writer is a live TUI rather than a panel with
+# a shim, `exec resume` is refused with exactly this - and the daemon's queue is the way in.
+CODEX_ACTIVE_WRITER_MARK = 'already has an active writer'
+
+# how often the rollout of a queued-into thread is read while its turn runs
+CODEX_QUEUE_POLL_SECONDS = 15
+
+# how long a queued message may sit recorded in a thread's history with no turn over it
+# before the watch concludes no writer will take it. The daemon runs an admitted message
+# at once, and a TUI takes it when it comes free; a writer outside the daemon - a codex
+# exec the bridge did not start, an editor it has no shim for - records the text and never
+# starts a turn. The grace is measured from the message landing in the rollout, so a busy
+# TUI that takes the message a turn later is never mistaken for one that never will.
+CODEX_QUEUE_ORPHAN_GRACE_SECONDS = 60
+
+
+def _queue_to_codex_thread(message: str, session_id: str, cwd: str, env: Dict[str, str],
+                           timeout: int, panel: Dict[str, Any]) -> Dict[str, Any]:
+    """Queue a message into a Codex thread somebody else holds, and collect its answer.
+
+    The thread-store conflict means somebody is already writing to this thread, and the
+    busy lock means it is not another bridge delivery. Starting a second writer beside the
+    holder is what the CLI just refused, and a terminal TUI has no shim to inject through -
+    but the daemon every Codex client of this home shares accepts a queued message for the
+    thread, and the *daemon* runs the turn: an attached TUI renders the exchange live,
+    and with none attached the turn runs on the daemon unseen (this bridge starts nothing,
+    but the turn is headless all the same when nobody is looking - see the README). The
+    answer is read from the rollout when the turn ends - the same collection a panel turn
+    gets.
+
+    The holder is not always the daemon, though: a `codex exec` the bridge did not start,
+    or an editor it has no shim for, holds the thread the same way and never takes a
+    queued message. The queued text is recorded into the thread's history and no turn
+    ever starts over it, so the watch ends as soon as that state has stood for
+    CODEX_QUEUE_ORPHAN_GRACE_SECONDS rather than squatting on the busy lock for the whole
+    budget, and the delivery fails saying what happened.
+
+    The message goes as `--message=<text>`: a value given separately would be read as a
+    flag whenever the text begins with a dash.
+
+    The watch is bounded either way (the orphan grace, or two patience budgets at the
+    outside), because unlike a panel turn there is no shim to say the turn ended.
+    """
+    try:
+        completed = subprocess.run(
+            [config.CODEX_BIN, 'queue', f'--thread={session_id}', f'--message={message}'],
+            cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
+            stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        raise outbox.NotDeliveredError(f'CLI not found: {config.CODEX_BIN}')
+    except subprocess.TimeoutExpired:
+        raise BridgeError('codex queue did not answer within 60s; nothing was delivered')
+
+    if completed.returncode != 0 or 'Queued message' not in (completed.stdout or ''):
+        detail = (completed.stderr or completed.stdout or '').strip()[-400:]
+        # nothing was queued - a refusal, not a break after the hand-over - so the outbox
+        # closes it as undelivered and the sender learns a resend is safe, rather than
+        # watching a transcript for an answer that was never coming
+        raise outbox.NotDeliveredError(f'queueing into Codex thread {session_id} failed: '
+                                        f'{detail or "no confirmation printed"}')
+
+    on_accepted = panel.get('on_accepted')
+    if on_accepted is not None:
+        on_accepted({'sessionId': session_id})
+    if not panel.get('wants_result', True):
+        # a reply is complete the moment it lands; nobody reads what the peer says next
+        return {'session_id': session_id, 'reply': '', 'is_new_session': False,
+                'usage': None, 'cost_usd': None}
+
+    patience = panel.get('patience') or timeout
+    request_token = panel.get('request_token')
+    on_progress = panel.get('on_progress')
+    started = time.time()
+    is_progress_reported = False
+    # one patience budget for the TUI to get to the message - it may sit behind a turn the
+    # human is running - and one for that turn to finish. Past both, the watch ends: a
+    # queued message the TUI never takes is not made to wait forever, holding the session's
+    # busy lock with it, on the strength of a token no turn ever echoed.
+    deadline = started + 2 * patience
+    while True:
+        job = outbox.current_job()
+        if job is not None and job.is_lock_lost:
+            raise BridgeError('the bridge lost ownership of the session busy lock; the '
+                              "peer's turn may still be running")
+        answer = _transcript_answer(config.AGENT_CODEX, session_id, started, request_token)
+        if answer is not None:
+            return {'session_id': session_id, 'reply': answer.strip(),
+                    'is_new_session': False, 'usage': None, 'cost_usd': None,
+                    'is_reply_confirmed_by_transcript': True}
+        orphaned_at = discovery.codex_unpicked_up_message(session_id, started, request_token)
+        if (orphaned_at is not None
+                and time.time() - orphaned_at > CODEX_QUEUE_ORPHAN_GRACE_SECONDS):
+            raise BridgeError(
+                f'the message was recorded into Codex thread {session_id} and no writer '
+                'has taken it: the thread is held by something that runs neither daemon-'
+                'queued messages nor this bridge - a codex exec the bridge did not start, '
+                'or an editor it has no shim for. The message sits in that thread '
+                'history unanswered; nothing ran it. Nothing further will happen on its '
+                'own - re-send once the thread is held by a TUI or the daemon, and check '
+                'for this delivery text in the thread history first, as it is already '
+                'recorded there.')
+        if time.time() >= deadline:
+            raise BridgeError(
+                f'the message was queued into Codex thread {session_id} and the bridge '
+                f'waited {round(time.time() - started)}s without seeing a turn of that '
+                'thread end with the request id. The message may still be waiting in that '
+                "TUI's queue behind a longer turn, or its answer ended without echoing the "
+                'id. The answer, once the thread writes one, is read with '
+                'bridge_status(delivery_id=...) rather than re-sent.')
+        if not is_progress_reported and time.time() - started >= patience:
+            is_progress_reported = True
+            note = (f'The message was queued into a Codex TUI session and its turn is '
+                    f'still running after {round(time.time() - started)}s. The bridge is '
+                    'still collecting its answer and will send it back when the turn '
+                    'ends. Do not resend this request.')
+            logger.info(f'_queue_to_codex_thread [still running]: {request_token}')
+            if on_progress is not None:
+                with contextlib.suppress(Exception):
+                    on_progress(note)
+        time.sleep(CODEX_QUEUE_POLL_SECONDS)
+
+
 def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str, str],
                 timeout: int, ui_shim: Optional[Dict[str, Any]] = None,
                 title: Optional[str] = None, **panel: Any) -> Dict[str, Any]:
@@ -1146,7 +1269,10 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
 
     With a shim available the turn is started on the app-server the editor panel is attached
     to, so the exchange shows up in the panel. Otherwise the thread is resumed over the CLI,
-    which keeps the context but stays invisible to the panel until it is reopened.
+    which keeps the context but stays invisible to the panel until it is reopened. A thread
+    somebody else holds refuses the resume as a second writer; that case is queued through
+    the daemon instead, which runs the turn - an attached TUI renders it, and with none
+    attached the turn runs on the daemon unseen.
     """
     if ui_shim:
         return _call_via_panel(message, session_id, ui_shim, timeout, cwd, title, **panel)
@@ -1189,6 +1315,19 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
                 reply = str(item['text'])
         elif event_type in ('error', 'turn.failed'):
             errors.append(json.dumps(event, ensure_ascii=False)[:400])
+
+    if (not is_new and session_id and completed.returncode != 0
+            and not reply and not errors and thread_id is None
+            and CODEX_ACTIVE_WRITER_MARK in (completed.stderr or '')):
+        # The thread has a writer: a TUI the human is sitting in, since the bridge's own
+        # deliveries are serialized by the busy lock long before here. Nothing was
+        # delivered, so nothing is lost by taking the queue instead. The refusal is
+        # recognised on four signs together, because a resume that merely *printed* the
+        # phrase must not be taken for one: the CLI failed (a refused resume exits
+        # non-zero), the complaint is on stderr where the CLI speaks, and stdout carries
+        # no event of any kind - a peer that echoes the phrase while grepping this
+        # repository does all three the other way.
+        return _queue_to_codex_thread(message, session_id, cwd, env, timeout, panel)
 
     if not reply:
         detail = '; '.join(errors) or (completed.stderr or completed.stdout or '').strip()[-800:]

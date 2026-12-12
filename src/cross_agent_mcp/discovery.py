@@ -1358,6 +1358,75 @@ def _pick_answer(turns: List[Dict[str, Any]], after: Optional[float], token: Opt
     return fresh[0], None
 
 
+def codex_unpicked_up_message(session_id: str, after: float,
+                              token: Optional[str]) -> Optional[float]:
+    """When a Codex rollout shows this bridge's queued message recorded but never answered.
+
+    A message `codex queue` admits is run by the daemon, or taken by a TUI, within moments
+    of being recorded. A thread whose writer is neither - a `codex exec` the bridge did
+    not start, an editor panel it has no shim for - never answers it, and what the rollout
+    is left with (0.177.4 and 0.159.2 alike) is a turn built around the message that
+    aborts with no answer after it:
+
+        task_started / message(user, the bridge's token) / item_completed(UserMessage)
+        / message(user) / turn_aborted
+
+    Reading only the newest record misses that - `turn_aborted` is an event like the ones
+    a taken message produces. So this reads the turn: walking newest-first, it returns the
+    `turn_aborted` that closed a turn carrying the token-bearing user message with no
+    answer content newer than it - no `task_complete`, no completed `AgentMessage` item,
+    no assistant `response_item`. Nothing else settles it. An open turn looks exactly like
+    the settled one until its first output is written, and a reasoning-heavy model on a
+    slow provider can take past the grace to write it, so a turn that has not closed
+    keeps the watch going to the deadline - the review measured a 120 s first output
+    orphaned by the earlier probe at 61 s, with a failure text inviting the very re-send
+    that would have run the request twice. A turn a human interrupts is the same state
+    and ends the same way: an interrupted turn will not answer the message either.
+    """
+    if not token:
+        return None
+    session = find_session(config.AGENT_CODEX, session_id)
+    path = (session or {}).get('path')
+    if not path:
+        return None
+
+    settled_at: Optional[float] = None  # the turn_aborted, when one closed the turn
+    for entry in _parsed(_tail_lines(path)):
+        epoch = _entry_epoch(entry)
+        if epoch is None or epoch <= after:
+            return None  # nothing newer than the send: nothing was recorded at all
+        payload = entry.get('payload') if isinstance(entry.get('payload'), dict) else {}
+        item_type = payload.get('type')
+        if entry.get('type') == 'event_msg':
+            if item_type == 'task_complete':
+                return None  # a turn finished after the send: it is the answer's business
+            if item_type == 'item_completed':
+                completed = payload.get('item') if isinstance(payload.get('item'), dict) else {}
+                if completed.get('type') in ('agent_message', 'AgentMessage'):
+                    return None  # answer content newer than the message
+                continue  # a UserMessage completion, a tool result: the turn is moving
+            if item_type == 'turn_aborted':
+                settled_at = epoch
+                continue
+            continue  # task_started and the rest: keep walking to the message
+        if payload.get('role') == 'assistant':
+            return None  # narration or an answer newer than the message: it was taken
+        if payload.get('role') == 'user':
+            # the token is looked for in the serialised payload: a Codex user item carries
+            # its text in `input_text` content blocks that _extract_text does not read,
+            # and the token is plain ASCII that no escaping rearranges
+            if token in json.dumps(payload):
+                # only a closed turn settles it: an open one over the message looks the
+                # same until its first output, and that output may take past the grace
+                return settled_at
+            continue
+        # a record the probe does not read - a tool call, reasoning, a function output -
+        # is still activity newer than the send, and only a turn that was never going to
+        # answer the message leaves none
+        return None
+    return None
+
+
 def peer_progress(agent: str, session_id: str, after: Optional[float] = None,
                   token: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """What a session's transcript says about a request: the answer, or that it is still working.
