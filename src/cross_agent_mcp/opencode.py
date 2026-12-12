@@ -163,17 +163,54 @@ def send_prompt(session_id: str, text: str,
     This is return traffic - a reply or a notice - so it asks for `queue`, never `steer`: the
     message must not cut into a turn the sender is in the middle of. The endpoint returns
     once the message is admitted to the session's inbox, not when the session answers it.
+
+    The answer is shaped like a panel shim's, because that is how it is consumed:
+
+    - `ok: True, accepted: True` - the service took the message;
+    - `ok: False, accepted: False` - nothing left this machine (no CLI, an unreachable
+      service, a refusal, a body the CLI could not carry), which the outbox classifies as
+      never-landed and may retry after re-resolving the route;
+    - `ok: False` with no `accepted` - the request may already have been admitted and a
+      duplicate would run the turn twice, so nothing is retried and the session's own
+      transcript is where the answer will be read from.
     """
     path = session_path(session_id)
     if path is None:
-        return {'ok': False, 'error': f'not an OpenCode session id: {session_id!r}'}
-    reply = _api('post', path + '/prompt', data={'text': text, 'delivery': 'queue'},
-                 timeout=timeout)
-    if reply is None:
-        return {'ok': False, 'is_transport_error': True,
-                'error': 'the OpenCode background service could not be reached'}
+        return {'ok': False, 'accepted': False,
+                'error': f'not an OpenCode session id: {session_id!r}'}
+
+    # The body rides as one argument of `opencode api`, the CLI's only way to send it: it
+    # takes neither stdin nor a file. Two consequences are accepted rather than worked
+    # around with a second implementation of the CLI's own auth: the text is visible in a
+    # `ps` listing for the life of the call, and a body past the kernel's per-argument
+    # limit (~128 KiB on Linux) cannot be sent this way at all - it fails below, as
+    # never-landed, rather than arriving cut.
+    data = json.dumps({'text': text, 'delivery': 'queue'})
+    try:
+        completed = subprocess.run(
+            [config.OPENCODE_BIN, 'api', 'post', path + '/prompt', '--data', data],
+            capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL,
+        )
+    except FileNotFoundError:
+        return {'ok': False, 'accepted': False,
+                'error': f'CLI not found: {config.OPENCODE_BIN}'}
+    except subprocess.TimeoutExpired:
+        return {'ok': False,
+                'error': f'the service did not confirm the prompt within {timeout}s. It may '
+                         'already be queued in the session; it is not re-sent, and the '
+                         "session's transcript is where its answer will be read from."}
+    except OSError as e:
+        return {'ok': False, 'accepted': False,
+                'error': f'the prompt could not be handed to the CLI: {e}'}
+
+    try:
+        reply = _parse_cli_reply(completed.stdout)
+    except NotAServiceReply:
+        detail = (completed.stderr or completed.stdout or 'no reply printed').strip()[-200:]
+        return {'ok': False, 'accepted': False,
+                'error': f'the service did not answer the prompt call: {detail}'}
     if reply.get('api_error'):
-        return {'ok': False, 'error': str(reply['api_error'])}
+        return {'ok': False, 'accepted': False, 'error': str(reply['api_error'])}
     return {'ok': True, 'accepted': True, 'sessionId': session_id}
 
 

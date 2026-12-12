@@ -518,6 +518,17 @@ def is_opencode_session_id(value: Any) -> bool:
     return isinstance(value, str) and OPENCODE_SESSION_ID_PATTERN.fullmatch(value) is not None
 
 
+def is_uuid_session_id(value: Any) -> bool:
+    """Whether `value` is shaped like the uuid the four transcript agents name sessions by.
+
+    For those agents this - not the permissive `is_session_id`, which must also accept
+    OpenCode's `ses_...` ids for the dispatch above - is what a validation wants: a Copilot
+    caller binding or a Grok host variable is none of OpenCode's business, and a `ses_...`
+    value must not pass for one.
+    """
+    return isinstance(value, str) and SESSION_ID_PATTERN.fullmatch(value) is not None
+
+
 def _opencode_connect() -> Optional[sqlite3.Connection]:
     """A read-only connection to the session database, or None when there is nothing to read.
 
@@ -539,13 +550,15 @@ def _opencode_connect() -> Optional[sqlite3.Connection]:
 def _opencode_activity_path() -> Optional[str]:
     """The file whose writes mean "some OpenCode session said something".
 
-    There is no per-session transcript: the database is every session. The write-ahead log is
-    the file that changes while the service writes, so it is what an inactivity timeout
-    watches; the main database file only changes at a checkpoint.
+    There is no per-session transcript: the database is every session. The write-ahead log
+    is the file that changes while the service writes, so it is what a listing's
+    `time_updated` reporting watches - named after the configured database file, wherever
+    CROSS_AGENT_OPENCODE_DB points it. An inactivity *timeout* must not watch it: every
+    session writes there, so an unrelated one would reset the timer of a stuck turn;
+    `session_activity` reads this one session's own row instead.
     """
-    directory = os.path.dirname(os.path.expanduser(config.OPENCODE_DB_PATH))
-    for name in ('opencode.db-wal', 'opencode.db'):
-        candidate = os.path.join(directory, name)
+    database = os.path.expanduser(config.OPENCODE_DB_PATH)
+    for candidate in (database + '-wal', database):
         if os.path.isfile(candidate):
             return candidate
     return None
@@ -610,6 +623,56 @@ def list_opencode_sessions(scope: str, cwd: str, limit: int = 20,
         info['cwd_relation'] = relation
         sessions.append(info)
     return sorted(sessions, key=_sort_key)
+
+
+def session_activity(agent: str, session_id: Optional[str]) -> Optional[Tuple[Any, ...]]:
+    """A signature of how far one session's own history has moved, or None when unknown.
+
+    An inactivity watch resets on this, so it has to answer for this session alone. For the
+    transcript-file agents that is one stat of the file; for OpenCode it is one read of the
+    session's own row - the database's shared write-ahead log would answer for every
+    session at once, and an unrelated one would keep a stuck turn alive.
+    """
+    if not session_id:
+        return None
+    try:
+        if agent == config.AGENT_OPENCODE:
+            return _opencode_session_activity(session_id)
+        session = find_session(agent, session_id)
+        path = (session or {}).get('path')
+        if not path:
+            return None
+        stat = os.stat(path)
+        return (stat.st_size, stat.st_mtime_ns)
+    except Exception as e:
+        logger.debug(f'session_activity [exception]: {agent} {session_id} {e}')
+        return None
+
+
+def _opencode_session_activity(session_id: str) -> Optional[Tuple[Any, ...]]:
+    """(session row updated, newest message time, highest message seq, newest part time).
+
+    Every message and part a turn writes moves one of these, and nothing another session
+    writes does.
+    """
+    connection = _opencode_connect()
+    if connection is None:
+        return None
+    try:
+        row = connection.execute(
+            'SELECT s.time_updated, '
+            '(SELECT COALESCE(MAX(m.seq), 0) FROM session_message m WHERE m.session_id = s.id), '
+            '(SELECT COALESCE(MAX(m.time_updated), 0) FROM session_message m WHERE m.session_id = s.id), '
+            '(SELECT COALESCE(MAX(p.time_updated), 0) FROM session_part p WHERE p.session_id = s.id) '
+            'FROM session_v2 s WHERE s.id = ?',
+            (session_id,),
+        ).fetchone()
+    except sqlite3.Error as e:
+        logger.debug(f'_opencode_session_activity [exception]: {session_id} {e}')
+        return None
+    finally:
+        connection.close()
+    return tuple(row) if row else None
 
 
 def _find_opencode_session(session_id: str) -> Optional[Dict[str, Any]]:

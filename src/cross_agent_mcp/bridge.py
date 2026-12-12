@@ -678,6 +678,23 @@ def exit_process(code: int) -> None:
         os._exit(code)
 
 
+def _write_stdin(process: 'subprocess.Popen', text: str) -> None:
+    """Hand a message to a child's stdin and close the pipe, from a thread of our own.
+
+    The thread blocks while the child is not reading, which is the correct amount of
+    waiting: the message goes out as the child accepts it. A child that exits first takes
+    the broken-pipe quietly - its message was refused, not lost in flight.
+    """
+    try:
+        process.stdin.write(text)
+        process.stdin.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            process.stdin.close()
+
+
 def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
              stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
     """Run a peer CLI to completion. `stdin_text` hands it the message instead of an argument.
@@ -703,15 +720,10 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
     if job is not None:
         agent = job.target_agent
         session_id = job.resolved_session_id or job.target_session_id or session_id
-    transcript_path = None
     transcript_activity = None
     if agent in config.AGENTS and session_id:
-        known = discovery.find_session(agent, session_id)
-        transcript_path = (known or {}).get('path')
-        if transcript_path:
-            with contextlib.suppress(OSError):
-                stat = os.stat(transcript_path)
-                transcript_activity = (stat.st_size, stat.st_mtime_ns)
+        with contextlib.suppress(Exception):
+            transcript_activity = discovery.session_activity(agent, session_id)
     try:
         # start_new_session puts the CLI in its own process group so the whole tree is killable
         process = subprocess.Popen(
@@ -723,6 +735,15 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
     except FileNotFoundError:
         raise outbox.NotDeliveredError(f'CLI not found: {command[0]}')
 
+    if stdin_text is not None:
+        # Written from a thread of our own, not handed to communicate(input=): communicate
+        # only registers stdin for writing while there is input left, and a retry after a
+        # timeout has none, so a message larger than the pipe buffer never finished being
+        # written and stdin was never closed - a slow-reading child of a large message ended
+        # up killed by the inactivity timeout with half its message undelivered.
+        threading.Thread(target=_write_stdin, args=(process, stdin_text),
+                         daemon=True).start()
+
     if not _track_child(process):
         # the server began to exit while this one was starting, after it stopped the others
         _terminate_group(process)
@@ -731,18 +752,15 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
     last_activity = time.monotonic()
     output_activity = (0, 0)
     poll_seconds = min(5, max(timeout / 4, 0.01))
-    stdin_pending = stdin_text  # handed over on the first wait only; a retry would re-send it
     try:
         while True:
             # communicate can be retried without losing output. TimeoutExpired carries the
             # bytes collected so far, including a partial UTF-8 character or JSON line.
             remaining = max(timeout - (time.monotonic() - last_activity), 0.01)
             try:
-                stdout, stderr = process.communicate(
-                    timeout=min(poll_seconds, remaining), input=stdin_pending)
+                stdout, stderr = process.communicate(timeout=min(poll_seconds, remaining))
                 break
             except subprocess.TimeoutExpired as e:
-                stdin_pending = None
                 if process.poll() is not None:
                     # The CLI finished, but its tools can still own a pipe. Preserve its
                     # result and clean that leftover group instead of leaking descendants.
@@ -776,15 +794,15 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
                                     outbox.persist(job)
                                 break
 
-                if not transcript_path and agent in config.AGENTS and session_id:
-                    known = discovery.find_session(agent, session_id)
-                    transcript_path = (known or {}).get('path')
-                if transcript_path:
-                    with contextlib.suppress(OSError):
-                        stat = os.stat(transcript_path)
-                        activity = (stat.st_size, stat.st_mtime_ns)
-                        is_active = is_active or activity != transcript_activity
-                        transcript_activity = activity
+                if agent in config.AGENTS and session_id:
+                    # asked again each round: a fresh Codex thread announces its id on stdout
+                    # only once it starts, and an OpenCode session's signature is a database
+                    # read rather than a file stat
+                    with contextlib.suppress(Exception):
+                        activity = discovery.session_activity(agent, session_id)
+                        if activity is not None and activity != transcript_activity:
+                            transcript_activity = activity
+                            is_active = True
                 if is_active:
                     last_activity = time.monotonic()
                 if time.monotonic() - last_activity < timeout:
@@ -1083,83 +1101,6 @@ def _call_claude(message: str, session_id: Optional[str], cwd: str, env: Dict[st
     }
 
 
-# A Codex thread accepts one writer. When the writer is a live TUI rather than a panel with
-# a shim, `exec resume` is refused with exactly this - and the daemon's queue is the way in.
-CODEX_ACTIVE_WRITER_MARK = 'already has an active writer'
-
-# how often the rollout of a queued-into thread is read while its turn runs
-CODEX_QUEUE_POLL_SECONDS = 15
-
-
-def _queue_to_codex_thread(message: str, session_id: str, cwd: str, env: Dict[str, str],
-                           timeout: int, panel: Dict[str, Any]) -> Dict[str, Any]:
-    """Queue a message into a Codex thread a live TUI holds, and collect its answer.
-
-    The thread-store conflict means somebody is already writing to this thread, and the
-    busy lock means it is not another bridge delivery: it is the TUI the human is sitting
-    in. Starting a second writer beside it is what the CLI just refused, and a terminal TUI
-    has no shim to inject through - but the daemon every Codex client of this home shares
-    accepts a queued message for the thread, and the writer that is already there processes
-    it. The exchange shows up in that TUI, the turn runs there, and the answer is read from
-    the rollout when it ends - the same collection a panel turn gets.
-
-    The message goes as `--message=<text>`: a value given separately would be read as a
-    flag whenever the text begins with a dash. This command is not a peer turn - it hands
-    the message to a session that is already running - so it is not started through
-    `_run_cli` and nothing counts it as a headless resume.
-    """
-    try:
-        completed = subprocess.run(
-            [config.CODEX_BIN, 'queue', f'--thread={session_id}', f'--message={message}'],
-            cwd=cwd, env=env, capture_output=True, text=True, timeout=60,
-            stdin=subprocess.DEVNULL,
-        )
-    except FileNotFoundError:
-        raise outbox.NotDeliveredError(f'CLI not found: {config.CODEX_BIN}')
-    except subprocess.TimeoutExpired:
-        raise BridgeError('codex queue did not answer within 60s; nothing was delivered')
-
-    if completed.returncode != 0 or 'Queued message' not in (completed.stdout or ''):
-        detail = (completed.stderr or completed.stdout or '').strip()[-400:]
-        raise BridgeError(f'queueing into Codex thread {session_id} failed: '
-                          f'{detail or "no confirmation printed"}')
-
-    on_accepted = panel.get('on_accepted')
-    if on_accepted is not None:
-        on_accepted({'sessionId': session_id})
-    if not panel.get('wants_result', True):
-        # a reply is complete the moment it lands; nobody reads what the peer says next
-        return {'session_id': session_id, 'reply': '', 'is_new_session': False,
-                'usage': None, 'cost_usd': None}
-
-    patience = panel.get('patience') or timeout
-    request_token = panel.get('request_token')
-    on_progress = panel.get('on_progress')
-    started = time.time()
-    is_progress_reported = False
-    while True:
-        job = outbox.current_job()
-        if job is not None and job.is_lock_lost:
-            raise BridgeError('the bridge lost ownership of the session busy lock; the '
-                              "peer's turn may still be running")
-        answer = _transcript_answer(config.AGENT_CODEX, session_id, started, request_token)
-        if answer is not None:
-            return {'session_id': session_id, 'reply': answer.strip(),
-                    'is_new_session': False, 'usage': None, 'cost_usd': None,
-                    'is_reply_confirmed_by_transcript': True}
-        if not is_progress_reported and time.time() - started >= patience:
-            is_progress_reported = True
-            note = (f'The message was queued into a Codex TUI session and its turn is '
-                    f'still running after {round(time.time() - started)}s. The bridge is '
-                    'still collecting its answer and will send it back when the turn '
-                    'ends. Do not resend this request.')
-            logger.info(f'_queue_to_codex_thread [still running]: {request_token}')
-            if on_progress is not None:
-                with contextlib.suppress(Exception):
-                    on_progress(note)
-        time.sleep(CODEX_QUEUE_POLL_SECONDS)
-
-
 def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str, str],
                 timeout: int, ui_shim: Optional[Dict[str, Any]] = None,
                 title: Optional[str] = None, **panel: Any) -> Dict[str, Any]:
@@ -1167,9 +1108,7 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
 
     With a shim available the turn is started on the app-server the editor panel is attached
     to, so the exchange shows up in the panel. Otherwise the thread is resumed over the CLI,
-    which keeps the context but stays invisible to the panel until it is reopened. A thread
-    a live TUI holds refuses the resume as a second writer; that case is queued through the
-    daemon instead, and the TUI - the writer that is already there - processes it.
+    which keeps the context but stays invisible to the panel until it is reopened.
     """
     if ui_shim:
         return _call_via_panel(message, session_id, ui_shim, timeout, cwd, title, **panel)
@@ -1189,13 +1128,6 @@ def _call_codex(message: str, session_id: Optional[str], cwd: str, env: Dict[str
     command.append(message)
 
     completed = _run_cli(command, cwd, _running_as(env, config.AGENT_CODEX, session_id), timeout)
-
-    if (not is_new and session_id and CODEX_ACTIVE_WRITER_MARK
-            in (completed.stderr or '') + (completed.stdout or '')):
-        # The thread has a writer: a TUI the human is sitting in, since the bridge's own
-        # deliveries are serialized by the busy lock long before here. The resume delivered
-        # nothing, so nothing is lost by taking the queue instead.
-        return _queue_to_codex_thread(message, session_id, cwd, env, timeout, panel)
 
     thread_id: Optional[str] = None
     reply = ''
@@ -1365,9 +1297,10 @@ def _call_opencode(message: str, session_id: Optional[str], cwd: str, env: Dict[
     completed = _run_cli(command, cwd, _running_as(env, config.AGENT_OPENCODE, target_id),
                          timeout, stdin_text=message)
 
-    # the events are one JSON object per line; `text` events carry only the new slice of a
-    # part, so they are accumulated per assistant message and the last one that said anything
-    # is the answer - narration between tool calls belongs to earlier messages
+    # the events are one JSON object per line. A `text` event carries one part's text -
+    # the new slice of it (2.4) or the part whole (2.5) - so the pieces are grouped by
+    # assistant message either way, and the last message that said anything is the
+    # answer; narration between tool calls belongs to earlier messages
     texts: Dict[str, str] = {}
     order: List[str] = []
     seen_session: Optional[str] = None
@@ -2180,9 +2113,14 @@ def _declared_session(sender_agent: str) -> Optional[str]:
     variable and is not that session.
     """
     agent, _, session_id = (os.environ.get(config.ENV_SELF_SESSION) or '').partition(':')
-    if agent == sender_agent and discovery.is_session_id(session_id):
-        return session_id.lower()
-    return None
+    if agent != sender_agent or not session_id:
+        return None
+    # a `ses_...` id is case-sensitive where a uuid is not, so the shape decides both the
+    # check and the casing; a codex started from inside a Claude turn inherits the variable
+    # without being that session, which the agent match above already rules out
+    if agent == config.AGENT_OPENCODE:
+        return session_id if discovery.is_opencode_session_id(session_id) else None
+    return session_id.lower() if discovery.is_uuid_session_id(session_id) else None
 
 
 def _host_declared_session(sender_agent: str) -> Optional[str]:
@@ -2198,7 +2136,7 @@ def _host_declared_session(sender_agent: str) -> Optional[str]:
         value = os.environ.get(config.ENV_COPILOT_SESSION)
         if not value:
             return None
-        if not discovery.is_session_id(value):
+        if not discovery.is_uuid_session_id(value):
             raise BridgeError('Copilot supplied an invalid SDK session UUID. Nothing was sent.')
         from . import copilot
         try:
@@ -2212,7 +2150,7 @@ def _host_declared_session(sender_agent: str) -> Optional[str]:
     if sender_agent != config.AGENT_GROK:
         return None
     value = os.environ.get(config.ENV_GROK_SESSION) or ''
-    return value.lower() if discovery.is_session_id(value) else None
+    return value.lower() if discovery.is_uuid_session_id(value) else None
 
 
 def _own_session_id(sender_agent: str) -> Optional[str]:
@@ -2249,7 +2187,7 @@ def _resolve_copilot_caller_session(caller_session_id: Optional[str] = None) -> 
     """Host metadata and the SDK's own process binding must not name different chats."""
     declared = _host_declared_session(config.AGENT_COPILOT)
     if caller_session_id:
-        if not discovery.is_session_id(caller_session_id):
+        if not discovery.is_uuid_session_id(caller_session_id):
             raise BridgeError('Copilot caller metadata has an invalid session UUID. Nothing was sent.')
         caller_session_id = caller_session_id.lower()
         if declared and declared != caller_session_id:
@@ -2379,7 +2317,7 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
 
     identity = caller.detect_caller()
     sender_agent = identity['agent']
-    if caller_agent == config.AGENT_COPILOT and discovery.is_session_id(caller_session_id):
+    if caller_agent == config.AGENT_COPILOT and discovery.is_uuid_session_id(caller_session_id):
         sender_agent = caller_agent
     if caller_agent == config.AGENT_OPENCODE and discovery.is_opencode_session_id(caller_session_id):
         sender_agent = caller_agent

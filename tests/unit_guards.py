@@ -51,7 +51,7 @@ os.environ.pop('CROSS_AGENT_DISABLE_HEADLESS', None)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/src')
 
-from cross_agent_mcp import bridge, config, discovery, outbox, panel, registry  # noqa: E402
+from cross_agent_mcp import bridge, config, discovery, opencode, outbox, panel, registry, server  # noqa: E402
 
 
 FAILURES = []
@@ -9217,9 +9217,9 @@ def test_a_registration_written_by_the_pull_request_shim_is_not_taken_for_a_loca
 
 
 def _opencode_store(sessions, messages=(), parts=()) -> str:
-    """A synthetic OpenCode database: `sessions` are (id, parent, directory, title, updated-ms,
-    archived) rows, `messages` are (id, session, type, seq, data) and `parts` are
-    (message-id, session, ordinal, data)."""
+    """A synthetic OpenCode database: `sessions` are (id, parent, directory, title, created-ms,
+    updated-ms, archived) rows, `messages` are (id, session, type, seq, created-ms, updated-ms,
+    data) and `parts` are (message-id, session, ordinal, type, created-ms, updated-ms, data)."""
     import sqlite3
 
     root = tempfile.mkdtemp(prefix='cross-agent-opencode-')
@@ -9238,7 +9238,7 @@ def _opencode_store(sessions, messages=(), parts=()) -> str:
         'PRIMARY KEY(message_id, ordinal));')
     connection.executemany('INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)', sessions)
     connection.executemany('INSERT INTO session_message VALUES (?,?,?,?,?,?,?)', messages)
-    connection.executemany('INSERT INTO session_part VALUES (?,?,?,?,?,?)', parts)
+    connection.executemany('INSERT INTO session_part VALUES (?,?,?,?,?,?,?)', parts)
     connection.commit()
     connection.close()
     return path
@@ -9249,11 +9249,15 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
     now_ms = int(time.time() * 1000)
     path = _opencode_store(
         sessions=[
-            # id, parent, directory, title, updated, archived
-            ('ses_MainKsZ046pI3', None, '/work/project', 'the review session', now_ms, None),
-            ('ses_SubAgent00001', 'ses_MainKsZ046pI3', '/work/project', 'a subagent', now_ms, None),
-            ('ses_OldArchived02', None, '/work/project', 'retired', now_ms, now_ms),
-            ('ses_OtherDir00003', None, '/work/other', 'another directory', now_ms - 5_000, None),
+            # id, parent, directory, title, created, updated, archived
+            ('ses_MainKsZ046pI3', None, '/work/project', 'the review session',
+             now_ms - 60_000, now_ms, None),
+            ('ses_SubAgent00001', 'ses_MainKsZ046pI3', '/work/project', 'a subagent',
+             now_ms - 60_000, now_ms, None),
+            ('ses_OldArchived02', None, '/work/project', 'retired',
+             now_ms - 60_000, now_ms, now_ms),
+            ('ses_OtherDir00003', None, '/work/other', 'another directory',
+             now_ms - 65_000, now_ms - 5_000, None),
         ],
         messages=[
             ('msg_1', 'ses_MainKsZ046pI3', 'user', 1, now_ms, now_ms,
@@ -9262,7 +9266,7 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
              json.dumps({'time': {'created': now_ms, 'completed': now_ms + 100}})),
         ],
         parts=[
-            ('msg_2', 'ses_MainKsZ046pI3', 0, 'text', now_ms, now_ms,
+            ('msg_2', 'ses_MainKsZ046pI3', 0, 'text', now_ms, now_ms + 100,
              json.dumps({'type': 'text', 'text': 'the review looks good'})),
         ])
     config.OPENCODE_DB_PATH = path
@@ -9301,13 +9305,37 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
         progress = discovery.peer_progress('opencode', 'ses_MainKsZ046pI3')
         check('peer progress reads the answer from the database',
               progress and progress['answer'] == 'the review looks good', str(progress))
+
+        # the inactivity watch resets on this, so an unrelated session writing must not
+        # move it - the shared write-ahead log would say yes for every session at once
+        import sqlite3 as sqlite3_module
+        activity = discovery.session_activity('opencode', 'ses_MainKsZ046pI3')
+        check('a session activity signature is answered for one session',
+              activity is not None and len(activity) == 4, str(activity))
+        other = discovery.session_activity('opencode', 'ses_OtherDir00003')
+        check('and each session has its own', other is not None and other != activity,
+              f'{activity} vs {other}')
+        writer = sqlite3_module.connect(path)
+        try:
+            writer.execute(
+                'INSERT INTO session_message VALUES (?,?,?,?,?,?,?)',
+                ('msg_99', 'ses_OtherDir00003', 'user', 7, now_ms + 9_000, now_ms + 9_000,
+                 json.dumps({'time': {'created': now_ms}, 'text': 'unrelated'})))
+            writer.commit()
+        finally:
+            writer.close()
+        check('a write in another OpenCode session does not move this one\'s watch',
+              discovery.session_activity('opencode', 'ses_MainKsZ046pI3') == activity
+              and discovery.session_activity('opencode', 'ses_OtherDir00003') != other)
+        check('a session that is not in the store has no activity to watch',
+              discovery.session_activity('opencode', 'ses_NoneAnywhere') is None)
     finally:
         config.OPENCODE_DB_PATH = original
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
 
     # a newest message with no answer yet: the session is mid-turn
     open_now = _opencode_store(
-        sessions=[('ses_WaitingOnAns', None, '/w', None, now_ms, None)],
+        sessions=[('ses_WaitingOnAns', None, '/w', None, now_ms - 60_000, now_ms, None)],
         messages=[
             ('msg_9', 'ses_WaitingOnAns', 'user', 1, now_ms, now_ms,
              json.dumps({'time': {'created': now_ms}, 'text': 'go'})),
@@ -9377,7 +9405,7 @@ def test_the_opencode_run_parser_takes_the_last_message_that_spoke() -> None:
         except outbox.PeerBusyError:
             check('a session mid-turn is refused rather than steered into', True)
     finally:
-        opencode.active_session_ids = original
+        opencode.active_session_ids = original[1]
 
     def failing_run_cli(command, cwd, env, timeout, stdin_text=None):
         return __import__('subprocess').CompletedProcess(
@@ -9394,7 +9422,7 @@ def test_the_opencode_run_parser_takes_the_last_message_that_spoke() -> None:
         except bridge.BridgeError as e:
             check('a run that only reported an error is a failed delivery', 'boom' in str(e))
     finally:
-        bridge._run_cli = original
+        bridge._run_cli = original[0]
 
 
 def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
@@ -9411,91 +9439,75 @@ def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
     except opencode.NotAServiceReply:
         check('output with no JSON in it is not mistaken for a reply', True)
 
-
-def test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused() -> None:
-    """A Codex thread accepts one writer. A resume into a thread a TUI holds is refused
-    with a thread-store conflict - the same second-writer situation the panel shims exist
-    to avoid, in a terminal where no shim can be installed. The daemon's queue is the way
-    in: the message is handed to the writer that is already there, and the answer is read
-    from the rollout when its turn ends."""
-    original = (bridge._run_cli, bridge._transcript_answer)
+    # a prompt's failure modes answer the three questions the retry machinery asks: did it
+    # leave, may it have landed, did the service refuse it
     import subprocess as subprocess_module
 
-    queued_commands = []
-    accepted = []
-
-    def fake_run_cli(command, cwd, env, timeout, stdin_text=None):
-        return subprocess_module.CompletedProcess(
-            command, 1,
-            stdout='',
-            stderr='Error: thread/resume: thread/resume failed: thread sid-held '
-                   'already has an active writer (code -32600)')
-
-    def fake_subprocess_run(command, **kwargs):
-        queued_commands.append(command)
-        return subprocess_module.CompletedProcess(
-            command, 0, stdout=f'Queued message q1 for thread sid-held.\n', stderr='')
-
-    def fake_transcript_answer(agent, session_id, after, token):
-        return f'the answer, ending with {token}'
-
-    bridge._run_cli = fake_run_cli
-    bridge._transcript_answer = fake_transcript_answer
     real_run = subprocess_module.run
-    subprocess_module.run = fake_subprocess_run
     try:
-        result = bridge._call_codex(
-            'a message that starts with --dash', 'sid-held', '/w', {}, 30,
-            on_accepted=lambda response: accepted.append(response),
-            wants_result=True, request_token='req_1_aaaaaa', patience=5)
+        def missing_cli(command, **kwargs):
+            raise FileNotFoundError('opencode')
 
-        check('a refused resume is queued through the daemon instead',
-              queued_commands and queued_commands[0][:2] == ['codex', 'queue'], str(queued_commands))
-        check('and the message rides as --message=, so a leading dash is not a flag',
-              any(str(arg).startswith('--message=a message that starts with --dash')
-                  for arg in queued_commands[0]), str(queued_commands[0]))
-        check('the thread is named by id',
-              '--thread=sid-held' in queued_commands[0], str(queued_commands[0]))
-        check('the queue taking the message counts as the peer having it',
-              accepted == [{'sessionId': 'sid-held'}], str(accepted))
-        check('the answer is the turn the TUI wrote, read from the rollout',
-              result['reply'] == 'the answer, ending with req_1_aaaaaa'
-              and result['is_reply_confirmed_by_transcript'] is True, str(result))
+        subprocess_module.run = missing_cli
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        check('no CLI is a never-landed answer the outbox may retry',
+              answer.get('ok') is False and answer.get('accepted') is False, str(answer))
+
+        def slow_cli(command, **kwargs):
+            raise subprocess_module.TimeoutExpired(command, 1)
+
+        subprocess_module.run = slow_cli
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        check('a timeout may already be queued, so nothing is retried',
+              answer.get('ok') is False and 'accepted' not in answer, str(answer))
+
+        def refused_cli(command, **kwargs):
+            return subprocess_module.CompletedProcess(
+                command, 1,
+                stdout='{"_tag":"SessionNotFoundError","message":"Session not found: ses_Good"}\n'
+                       'HTTP 404 Not Found\n',
+                stderr='')
+
+        subprocess_module.run = refused_cli
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        check('a service refusal is never-landed with its reason',
+              answer.get('accepted') is False
+              and 'Session not found' in answer.get('error', ''), str(answer))
+
+        def happy_cli(command, **kwargs):
+            return subprocess_module.CompletedProcess(command, 0, stdout='{"data":{}}\n', stderr='')
+
+        subprocess_module.run = happy_cli
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        check('a confirmed prompt reports the session and acceptance',
+              answer.get('ok') is True and answer.get('accepted') is True
+              and answer.get('sessionId') == 'ses_Good', str(answer))
+
+        check('a malformed session id never reaches the CLI',
+              opencode.send_prompt('not-an-id', 'hi').get('accepted') is False)
     finally:
         subprocess_module.run = real_run
 
-    # a queue that refuses is a failed delivery, not a silent one
-    def failing_subprocess_run(command, **kwargs):
-        return subprocess_module.CompletedProcess(
-            command, 1, stdout='', stderr='Error: thread not found: sid-held')
 
-    subprocess_module.run = failing_subprocess_run
-    try:
-        try:
-            bridge._call_codex('hi', 'sid-held', '/w', {}, 30)
-            check('a queue refusal fails the delivery saying so', False)
-        except bridge.BridgeError as e:
-            check('a queue refusal fails the delivery saying so',
-                  'thread not found' in str(e) and 'sid-held' in str(e))
-    finally:
-        subprocess_module.run = real_run
-
-    # a new session never reaches the fallback: no conflict can name a thread it just made
-    subprocess_module.run = fake_subprocess_run
-    queued_before = len(queued_commands)
-    try:
-        bridge._run_cli = lambda command, cwd, env, timeout, stdin_text=None: (
-            subprocess_module.CompletedProcess(
-                command, 1, stdout='', stderr='already has an active writer'))
-        try:
-            bridge._call_codex('hi', None, '/w', {}, 30, is_new_session=True)
-            check('a new session does not queue into a held thread', False)
-        except bridge.BridgeError:
-            check('a new session does not queue into a held thread',
-                  len(queued_commands) == queued_before)
-    finally:
-        bridge._run_cli, bridge._transcript_answer = original
-        subprocess_module.run = real_run
+def test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole() -> None:
+    """`_run_cli` hands a stdin message over from a thread of its own. communicate(input=)
+    re-registers stdin for writing only while there is input left, so after a timeout
+    retry the rest of a message larger than the pipe buffer was never written and stdin
+    never closed - a child that started reading late was killed by the inactivity timeout
+    with half the message (found in review, reproduced with a 200 KB message and a child
+    reading more than 5 s late; OpenCode today reads at once, so it was latent)."""
+    payload = '-' * 200_000
+    # reads stdin late (past one poll round), then reports how much it got; while it is
+    # quiet the pipe is full, which is exactly the case the thread has to survive
+    script = (
+        'import sys, time\n'
+        'time.sleep(1.2)\n'
+        'data = sys.stdin.read()\n'
+        'print(len(data))\n')
+    result = bridge._run_cli([sys.executable, '-B', '-c', script], STATE_ROOT,
+                             dict(os.environ), timeout=4, stdin_text=payload)
+    check('a 200 KB message a slow child reads whole arrives uncut',
+          result.stdout.strip() == str(len(payload)), repr(result.stdout[-40:]))
 
 
 def test_opencode_metadata_names_the_calling_session() -> None:
@@ -9511,6 +9523,34 @@ def test_opencode_metadata_names_the_calling_session() -> None:
     check('a caller that said nothing about itself gets nothing',
           server.caller_session_from_meta({'unrelated': 1}) is None
           and server.caller_agent_from_meta({'unrelated': 1}) is None)
+
+    # a ses_ id is OpenCode's shape alone: it is case-sensitive where a uuid is not, and
+    # it is nobody else's session id, however permissive the dispatch has to be
+    saved_self = os.environ.get(config.ENV_SELF_SESSION)
+    try:
+        os.environ[config.ENV_SELF_SESSION] = 'opencode:ses_MiXeDCase'
+        check('a declared OpenCode id keeps its case exactly',
+              bridge._declared_session('opencode') == 'ses_MiXeDCase')
+        os.environ[config.ENV_SELF_SESSION] = 'opencode:not-shaped-like-an-id'
+        check('and a malformed one is refused rather than guessed at',
+              bridge._declared_session('opencode') is None)
+        uuid = '0F8FAD5B-D9CB-469F-A165-70867728950E'
+        os.environ[config.ENV_SELF_SESSION] = 'codex:' + uuid
+        check('while a declared uuid still resolves case-insensitively',
+              bridge._declared_session('codex') == uuid.lower())
+    finally:
+        if saved_self is None:
+            os.environ.pop(config.ENV_SELF_SESSION, None)
+        else:
+            os.environ[config.ENV_SELF_SESSION] = saved_self
+
+    check('a ses_ id does not pass for a Copilot caller UUID',
+          discovery.is_uuid_session_id('ses_X') is False)
+    try:
+        bridge._resolve_copilot_caller_session('ses_X')
+        check('and the Copilot caller binding refuses it', False)
+    except bridge.BridgeError:
+        check('and the Copilot caller binding refuses it', True)
 
 
 def run_all() -> None:
@@ -9747,7 +9787,7 @@ def run_all() -> None:
     test_opencode_sessions_come_from_the_service_database()
     test_the_opencode_run_parser_takes_the_last_message_that_spoke()
     test_an_opencode_api_reply_is_read_for_what_it_is()
-    test_a_thread_a_live_tui_holds_is_queued_into_rather_than_refused()
+    test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole()
     test_opencode_metadata_names_the_calling_session()
 
 if __name__ == '__main__':
