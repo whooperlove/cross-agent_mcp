@@ -584,7 +584,12 @@ def _announce_stopped_delivery(job: outbox.Job) -> None:
     panel = _panel_session(job.sender_agent, job.sender_session_id, [])
     shim = (panel or {}).get('ui_shim')
     if shim is None and job.sender_agent == config.AGENT_OPENCODE:
+        # the service route would run a model turn on a queued prompt by default; a notice
+        # nobody is waiting for is admitted to the inbox only - waking the sender with a
+        # turn is the thing this function has always refused to do
         shim = opencode.return_route(job.sender_session_id)
+        if isinstance(shim, dict):
+            shim['resume'] = False
     if shim is None:
         logger.info(f'_announce_stopped_delivery [skipped]: {job.delivery_id} its sender has no '
                     'live panel to tell')
@@ -678,21 +683,27 @@ def exit_process(code: int) -> None:
         os._exit(code)
 
 
-def _write_stdin(process: 'subprocess.Popen', text: str) -> None:
-    """Hand a message to a child's stdin and close the pipe, from a thread of our own.
+def _write_stdin(pipe: Any, text: str) -> None:
+    """Hand a message to a child's stdin pipe and close it, from a thread of our own.
 
-    The thread blocks while the child is not reading, which is the correct amount of
-    waiting: the message goes out as the child accepts it. A child that exits first takes
-    the broken-pipe quietly - its message was refused, not lost in flight.
+    The pipe is deliberately not the Popen's `stdin` by the time it gets here:
+    `communicate()` flushes and closes `process.stdin` before its first select, racing this
+    thread - a writer that had already finished made communicate flush a closed file
+    (`ValueError`, five failing sends out of five in review), one blocked on a full pipe
+    could not be killed because communicate held the buffer lock past every deadline, and
+    one scheduled late had its message closed out from under it. Off the Popen, the
+    thread is the only writer: it blocks until the child reads, which is the correct
+    amount of waiting, and a child that exits first takes the broken pipe quietly - its
+    message was refused, not lost in flight.
     """
     try:
-        process.stdin.write(text)
-        process.stdin.flush()
-    except (BrokenPipeError, OSError):
+        pipe.write(text)
+        pipe.flush()
+    except (BrokenPipeError, ValueError, OSError):
         pass
     finally:
         with contextlib.suppress(Exception):
-            process.stdin.close()
+            pipe.close()
 
 
 def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
@@ -720,10 +731,25 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
     if job is not None:
         agent = job.target_agent
         session_id = job.resolved_session_id or job.target_session_id or session_id
+    # What an idle watch compares against, resolved once per delivery. The transcript-file
+    # agents keep the found session's path for the whole run and stat it on each round -
+    # on a real store a find is a glob over thousands of files against microseconds for the
+    # stat - while OpenCode has no file to keep: its signature is one read of the session's
+    # own row in the database, precise where a shared write-ahead log would answer for
+    # every session at once.
     transcript_activity = None
+    watched_session = None
+    agent_is_opencode = agent == config.AGENT_OPENCODE
     if agent in config.AGENTS and session_id:
-        with contextlib.suppress(Exception):
-            transcript_activity = discovery.session_activity(agent, session_id)
+        if agent_is_opencode:
+            with contextlib.suppress(Exception):
+                transcript_activity = discovery.session_activity(agent, session_id)
+        else:
+            watched_session = discovery.find_session(agent, session_id)
+            if watched_session is not None and watched_session.get('path'):
+                with contextlib.suppress(OSError):
+                    stat = os.stat(watched_session['path'])
+                    transcript_activity = (stat.st_size, stat.st_mtime_ns)
     try:
         # start_new_session puts the CLI in its own process group so the whole tree is killable
         process = subprocess.Popen(
@@ -736,12 +762,14 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
         raise outbox.NotDeliveredError(f'CLI not found: {command[0]}')
 
     if stdin_text is not None:
-        # Written from a thread of our own, not handed to communicate(input=): communicate
-        # only registers stdin for writing while there is input left, and a retry after a
-        # timeout has none, so a message larger than the pipe buffer never finished being
-        # written and stdin was never closed - a slow-reading child of a large message ended
-        # up killed by the inactivity timeout with half its message undelivered.
-        threading.Thread(target=_write_stdin, args=(process, stdin_text),
+        # Written from a thread of our own, and the pipe leaves the Popen before it does:
+        # communicate(input=) only registers stdin for writing while there is input left, so
+        # a retry after a timeout never finished writing a message larger than the pipe
+        # buffer - and communicate() itself would close process.stdin under the thread's
+        # feet (see _write_stdin for the three ways that race loses).
+        stdin_pipe = process.stdin
+        process.stdin = None
+        threading.Thread(target=_write_stdin, args=(stdin_pipe, stdin_text),
                          daemon=True).start()
 
     if not _track_child(process):
@@ -794,15 +822,25 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
                                     outbox.persist(job)
                                 break
 
-                if agent in config.AGENTS and session_id:
-                    # asked again each round: a fresh Codex thread announces its id on stdout
-                    # only once it starts, and an OpenCode session's signature is a database
-                    # read rather than a file stat
+                if agent_is_opencode and session_id:
                     with contextlib.suppress(Exception):
                         activity = discovery.session_activity(agent, session_id)
                         if activity is not None and activity != transcript_activity:
                             transcript_activity = activity
                             is_active = True
+                elif agent in config.AGENTS and session_id:
+                    # the path is found once and re-found only while unknown - a fresh
+                    # Codex thread announces its id on stdout only once it starts
+                    if watched_session is None:
+                        watched_session = discovery.find_session(agent, session_id)
+                    watched_path = (watched_session or {}).get('path')
+                    if watched_path:
+                        with contextlib.suppress(OSError):
+                            stat = os.stat(watched_path)
+                            activity = (stat.st_size, stat.st_mtime_ns)
+                            if activity != transcript_activity:
+                                transcript_activity = activity
+                                is_active = True
                 if is_active:
                     last_activity = time.monotonic()
                 if time.monotonic() - last_activity < timeout:
@@ -1268,13 +1306,23 @@ def _call_opencode(message: str, session_id: Optional[str], cwd: str, env: Dict[
     """
     if ui_shim:
         # return traffic: the reply is handed to the service, queued behind any running turn,
-        # and nobody reads what the sender says next
-        response = uihook.send(message, ui_shim, session_id, timeout)
+        # and nobody reads what the sender says next. The delivery's own id goes along as the
+        # endpoint's idempotency id, so a retry after a timeout or an unclear answer admits
+        # the message once rather than running the turn twice.
+        prompt_id = None
+        job = outbox.current_job()
+        if job is not None:
+            prompt_id = f'msg_{job.delivery_id}_{job.kind}'
+        response = uihook.send(message, ui_shim, session_id, timeout, prompt_id=prompt_id)
         _raise_for_panel_failure(response)
         return {'session_id': session_id or '', 'reply': '', 'is_new_session': False,
                 'usage': None, 'cost_usd': None}
 
-    if session_id:
+    if session_id and not config.DISABLE_HEADLESS:
+        # skipped under the setting on purpose: the probe goes through `opencode api`,
+        # which starts a stopped service, and this delivery is about to be refused by
+        # `_run_cli` for starting anything at all - probing first would make the refusal
+        # a side effect that started something
         active = opencode.active_session_ids()
         if active is not None and session_id in active:
             # retried by the outbox with backoff, for as long as the delivery's patience holds
@@ -1491,6 +1539,11 @@ def _return_shim(agent: str, session_id: str, delivery_id: str,
             logger.info(f'_return_shim [no service]: {delivery_id} {what} for opencode session '
                         f'{session_id} has no reachable OpenCode service holding it; not '
                         'resuming it')
+            return route
+        if config.DISABLE_HEADLESS:
+            # the setting refuses *running* anything: the reply says what it has to and no
+            # more, admitted to the inbox without a model turn
+            route['resume'] = False
         return route
 
     panel: Optional[Dict[str, Any]] = None
@@ -1565,9 +1618,12 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
         hint = (f'Titles containing it: {", ".join(repr(t) for t in near)}. Names match '
                 'exactly, so pass one of these in full or use the session id.'
                 if near else 'Names match exactly, so part of a title finds nothing.')
+        shape = ('an OpenCode id starts with `ses_`'
+                 if target_agent == config.AGENT_OPENCODE else
+                 f'an id is a uuid, like {EXAMPLE_SESSION_ID}')
         raise BridgeError(
             f'no {target_agent} session is named {session_id!r}, and it is not a session id '
-            f'either: an id is a uuid, like {EXAMPLE_SESSION_ID}. Nothing was sent and no '
+            f'either: {shape}. Nothing was sent and no '
             f'session was created. {hint} Use list_agent_sessions to see what exists.')
 
     pin = registry.get_pin(target_agent, cwd)

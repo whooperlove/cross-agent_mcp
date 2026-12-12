@@ -105,19 +105,62 @@ def _api(method: str, path: str, data: Optional[Dict[str, Any]] = None,
         return None
 
 
+def service_status() -> Optional[bool]:
+    """Whether the background service is running, asked without starting anything.
+
+    `opencode service status` is the one question that does not start the service it asks
+    about - `opencode api` starts it when it is not running, which is not what a probe is
+    for. Its answer is parsed tolerantly: some builds reject one of the daemon flags on
+    the way (2.4.6 answers with usage and an error line, exit 1), and anything that does
+    not say running or stopped is `None` - unknown - never a guess.
+    """
+    try:
+        completed = subprocess.run(
+            [config.OPENCODE_BIN, 'service', 'status'],
+            capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as e:
+        logger.debug(f'service_status [exception]: {e}')
+        return None
+    if completed.returncode != 0:
+        return None
+    answer = (completed.stdout or '').lower()
+    if 'running' in answer and 'stopped' not in answer:
+        return True
+    if 'stopped' in answer:
+        return False
+    return None
+
+
 def service_info(refresh: bool = False) -> Optional[Dict[str, Any]]:
     """Whether the background service is reachable, and what it says about itself.
 
     Cached: this is asked once per send (the receipt's return-route probe) and once more when
     an answer is on its way back, and the answer does not change within a few seconds.
+
+    A stopped service is not started by asking about it: `service status` answers first,
+    and only a running one is asked for its info. A build whose `service status` cannot
+    answer (None) falls back to the API probe - which does start a stopped service, and is
+    refused under CROSS_AGENT_DISABLE_HEADLESS, where starting anything is exactly what is
+    being refused - so on those builds a stopped service stays stopped at the cost of the
+    return route refusing until the service is up.
     """
     global _info_cached_at, _info_cache
     if not refresh and _info_cache is not None and time.time() - _info_cached_at < INFO_CACHE_SECONDS:
         return _info_cache
 
-    info = _api('get', '/api/info', timeout=5)
-    if info is None or info.get('api_error'):
+    status = service_status()
+    if status is False:
         info = None
+    elif status is True:
+        reply = _api('get', '/api/info', timeout=5)
+        info = reply if reply is not None and not reply.get('api_error') else None
+    elif config.DISABLE_HEADLESS:
+        # unknown state, and finding out the usual way would start something
+        info = None
+    else:
+        reply = _api('get', '/api/info', timeout=5)
+        info = reply if reply is not None and not reply.get('api_error') else None
     _info_cached_at, _info_cache = time.time(), info
     return info
 
@@ -156,13 +199,29 @@ def active_session_ids() -> Optional[set]:
     return set(data.keys()) if isinstance(data, dict) else set()
 
 
+# `opencode api` takes neither stdin nor a file, so the body rides as one argument; Linux
+# caps a single argument at 128 KiB, and a bound below it turns the impossible size into a
+# plain never-landed answer rather than an E2BIG repeated by the retry machinery
+PROMPT_BODY_LIMIT_BYTES = 100_000
+
+
 def send_prompt(session_id: str, text: str,
-                timeout: float = API_TIMEOUT_SECONDS) -> Dict[str, Any]:
+                timeout: float = API_TIMEOUT_SECONDS, resume: bool = True,
+                prompt_id: Optional[str] = None) -> Dict[str, Any]:
     """Hand a message to the service for one session, queued behind any running turn.
 
     This is return traffic - a reply or a notice - so it asks for `queue`, never `steer`: the
     message must not cut into a turn the sender is in the middle of. The endpoint returns
     once the message is admitted to the session's inbox, not when the session answers it.
+
+    `resume` decides what admission means. The default is what a reply wants: the session
+    runs a turn over the message, in the service (a TUI renders it, and with none open the
+    service runs the turn alone). `resume=False` admits the message to the inbox without
+    calling the model - for a notice nobody is waiting for, and under
+    CROSS_AGENT_DISABLE_HEADLESS, where the delivery must not run a turn.
+
+    `prompt_id`, when given, is the endpoint's idempotency id: a call that timed out or
+    answered nothing can be sent again with the same id and the session admits it once.
 
     The answer is shaped like a panel shim's, because that is how it is consumed:
 
@@ -179,13 +238,21 @@ def send_prompt(session_id: str, text: str,
         return {'ok': False, 'accepted': False,
                 'error': f'not an OpenCode session id: {session_id!r}'}
 
-    # The body rides as one argument of `opencode api`, the CLI's only way to send it: it
-    # takes neither stdin nor a file. Two consequences are accepted rather than worked
-    # around with a second implementation of the CLI's own auth: the text is visible in a
-    # `ps` listing for the life of the call, and a body past the kernel's per-argument
-    # limit (~128 KiB on Linux) cannot be sent this way at all - it fails below, as
-    # never-landed, rather than arriving cut.
-    data = json.dumps({'text': text, 'delivery': 'queue'})
+    body: Dict[str, Any] = {'text': text, 'delivery': 'queue'}
+    if not resume:
+        body['resume'] = False
+    if prompt_id:
+        body['id'] = prompt_id
+    # ensure_ascii=False keeps non-ASCII what it is: the escapes would grow a non-Latin
+    # reply about sixfold and reach the argument limit at a fifth of the characters
+    data = json.dumps(body, ensure_ascii=False)
+    if len(data.encode('utf-8')) > PROMPT_BODY_LIMIT_BYTES:
+        return {'ok': False, 'accepted': False,
+                'error': f'the message is {len(data.encode("utf-8"))} bytes, past the '
+                f'{PROMPT_BODY_LIMIT_BYTES} the CLI can carry as one argument. Nothing '
+                'was sent; the answer, if one is written, is read with '
+                'bridge_status(delivery_id=...).'}
+
     try:
         completed = subprocess.run(
             [config.OPENCODE_BIN, 'api', 'post', path + '/prompt', '--data', data],
@@ -209,6 +276,13 @@ def send_prompt(session_id: str, text: str,
         detail = (completed.stderr or completed.stdout or 'no reply printed').strip()[-200:]
         return {'ok': False, 'accepted': False,
                 'error': f'the service did not answer the prompt call: {detail}'}
+    # a JSON body it printed is the answer only from a call that succeeded; a non-zero
+    # exit means the CLI gave up somewhere, and an untagged body is not proof it landed
+    if completed.returncode != 0:
+        reason = str(reply.get('api_error') or
+                     (completed.stderr or completed.stdout or 'unknown CLI failure').strip()[-200:])
+        return {'ok': False, 'accepted': False,
+                'error': f'the prompt call exited {completed.returncode}: {reason}'}
     if reply.get('api_error'):
         return {'ok': False, 'accepted': False, 'error': str(reply['api_error'])}
     return {'ok': True, 'accepted': True, 'sessionId': session_id}

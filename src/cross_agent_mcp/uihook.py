@@ -521,7 +521,8 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
          cwd: Optional[str] = None, title: Optional[str] = None,
          accept_timeout: Optional[int] = None,
          create_new: bool = False,
-         requires_interactive_client: bool = False) -> Dict[str, Any]:
+         requires_interactive_client: bool = False,
+         prompt_id: Optional[str] = None) -> Dict[str, Any]:
     """Hand a message to the panel.
 
     With `accept_timeout` the shim answers as soon as the peer has taken the message, with
@@ -554,8 +555,13 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
         if shim.get('transport') == 'opencode-api':
             from . import opencode
             if not session_id:
-                return {'ok': False, 'error': 'an OpenCode delivery needs its session id'}
-            return opencode.send_prompt(session_id, text, timeout + CONNECT_TIMEOUT_SECONDS)
+                return {'ok': False, 'accepted': False,
+                        'error': 'an OpenCode delivery needs its session id'}
+            # an admission call, not a turn: the short cap is the whole point, since a stuck
+            # CLI here holds the worker, the busy lock, and - worst case - a service startup
+            return opencode.send_prompt(
+                session_id, text, opencode.API_TIMEOUT_SECONDS,
+                resume=shim.get('resume', True), prompt_id=prompt_id)
         return _request_through_repair(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
     except PanelUnreachable as e:
         logger.error(f'send [unreachable]: {e}')

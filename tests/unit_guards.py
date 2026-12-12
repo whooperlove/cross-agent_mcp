@@ -9286,6 +9286,8 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
         found = discovery.find_session('opencode', 'ses_MainKsZ046pI3')
         check('an exact id finds its session, case and all',
               found and found['title'] == 'the review session', str(found))
+        check('an OpenCode session names no transcript file of its own',
+              found is not None and found.get('path') is None, str(found))
         check('and an id in the wrong case finds nothing, not a near match',
               discovery.find_session('opencode', 'ses_mainksz046pi3') is None)
         check('a ses_ id counts as an id where a uuid would',
@@ -9311,7 +9313,7 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
         import sqlite3 as sqlite3_module
         activity = discovery.session_activity('opencode', 'ses_MainKsZ046pI3')
         check('a session activity signature is answered for one session',
-              activity is not None and len(activity) == 4, str(activity))
+              activity is not None and len(activity) == 5, str(activity))
         other = discovery.session_activity('opencode', 'ses_OtherDir00003')
         check('and each session has its own', other is not None and other != activity,
               f'{activity} vs {other}')
@@ -9327,8 +9329,24 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
         check('a write in another OpenCode session does not move this one\'s watch',
               discovery.session_activity('opencode', 'ses_MainKsZ046pI3') == activity
               and discovery.session_activity('opencode', 'ses_OtherDir00003') != other)
+        # a subagent's work moves its own row, not the parent's - the quiet stretches a
+        # parent shows between events are why the children belong to the signature
+        writer = sqlite3_module.connect(path)
+        try:
+            writer.execute(
+                'INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)',
+                ('ses_ChildOfMain', 'ses_MainKsZ046pI3', '/work/project', 'subagent',
+                 now_ms, now_ms + 12_000, None))
+            writer.commit()
+        finally:
+            writer.close()
+        check("a subagent's write moves the parent's watch, though only its own row changed",
+              discovery.session_activity('opencode', 'ses_MainKsZ046pI3') != activity,
+              str(discovery.session_activity('opencode', 'ses_MainKsZ046pI3')))
         check('a session that is not in the store has no activity to watch',
               discovery.session_activity('opencode', 'ses_NoneAnywhere') is None)
+        check('and the transcript-file agents are no business of the database read',
+              discovery.session_activity('claude', 'ses_MainKsZ046pI3') is None)
     finally:
         config.OPENCODE_DB_PATH = original
         shutil.rmtree(os.path.dirname(path), ignore_errors=True)
@@ -9474,17 +9492,59 @@ def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
               answer.get('accepted') is False
               and 'Session not found' in answer.get('error', ''), str(answer))
 
+        seen_bodies = []
+
         def happy_cli(command, **kwargs):
+            seen_bodies.append(command[command.index('--data') + 1])
             return subprocess_module.CompletedProcess(command, 0, stdout='{"data":{}}\n', stderr='')
 
         subprocess_module.run = happy_cli
-        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1,
+                                      prompt_id='msg_req_1_reply')
         check('a confirmed prompt reports the session and acceptance',
               answer.get('ok') is True and answer.get('accepted') is True
               and answer.get('sessionId') == 'ses_Good', str(answer))
+        check('the idempotency id travels on the body',
+              seen_bodies and '"id": "msg_req_1_reply"' in seen_bodies[-1]
+              and '"resume"' not in seen_bodies[-1], str(seen_bodies[-1:]))
+
+        opencode.send_prompt('ses_Good', 'a notice', timeout=1, resume=False,
+                             prompt_id='msg_req_1_notice')
+        check('a notice is admitted without resuming the agent',
+              '"resume": false' in seen_bodies[-1], seen_bodies[-1])
+
+        def untagged_failure(command, **kwargs):
+            return subprocess_module.CompletedProcess(command, 1, stdout='{"unrelated": 1}\n',
+                                                       stderr='')
+        subprocess_module.run = untagged_failure
+        answer = opencode.send_prompt('ses_Good', 'hi', timeout=1)
+        check('a non-zero exit with untagged JSON is not acceptance',
+              answer.get('accepted') is False and 'exited 1' in answer.get('error', ''),
+              str(answer))
+
+        answer = opencode.send_prompt('ses_Good', 'x' * 120_000, timeout=1)
+        check('a body past the argument limit is refused before the CLI runs',
+              answer.get('accepted') is False and len(seen_bodies) == 2, str(answer))
 
         check('a malformed session id never reaches the CLI',
               opencode.send_prompt('not-an-id', 'hi').get('accepted') is False)
+
+        # `service status` is the one question that starts nothing; its answer decides
+        # whether anything else may be asked
+        def status_cli_for(word):
+            def status_cli(command, **kwargs):
+                if word == 'broken':
+                    return subprocess_module.CompletedProcess(
+                        command, 1, stdout='USAGE\n', stderr='ERROR: flag\n')
+                return subprocess_module.CompletedProcess(
+                    command, 0, stdout=word + '\n', stderr='')
+            return status_cli
+
+        for word, expected in (('running', True), ('stopped', False), ('broken', None)):
+            subprocess_module.run = status_cli_for(word)
+            check(f'service status reads `{word}` as '
+                  + ('running' if expected else 'stopped' if expected is False else 'unknown'),
+                  opencode.service_status() == expected)
     finally:
         subprocess_module.run = real_run
 
@@ -9496,6 +9556,15 @@ def test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole() -> None:
     never closed - a child that started reading late was killed by the inactivity timeout
     with half the message (found in review, reproduced with a 200 KB message and a child
     reading more than 5 s late; OpenCode today reads at once, so it was latent)."""
+    # a short message, written whole at once: this is the case the thread lost most
+    # often, because communicate() flushed and closed process.stdin the moment the writer
+    # had finished - five real sends out of five failed this way in review
+    short_script = 'import sys\nprint(len(sys.stdin.read()))\n'
+    result = bridge._run_cli([sys.executable, '-B', '-c', short_script], STATE_ROOT,
+                             dict(os.environ), timeout=10, stdin_text='hi')
+    check('a short message arrives whole and turns once',
+          result.returncode == 0 and result.stdout.strip() == '2', repr(result.stdout[-40:]))
+
     payload = '-' * 200_000
     # reads stdin late (past one poll round), then reports how much it got; while it is
     # quiet the pipe is full, which is exactly the case the thread has to survive
@@ -9507,7 +9576,20 @@ def test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole() -> None:
     result = bridge._run_cli([sys.executable, '-B', '-c', script], STATE_ROOT,
                              dict(os.environ), timeout=4, stdin_text=payload)
     check('a 200 KB message a slow child reads whole arrives uncut',
-          result.stdout.strip() == str(len(payload)), repr(result.stdout[-40:]))
+          result.returncode == 0 and result.stdout.strip() == str(len(payload)),
+          repr(result.stdout[-40:]))
+
+    # a child that never reads stdin is killed at the timeout: with the pipe held only by
+    # the writer thread, nothing else can block the kill, and a stuck turn must not squat
+    # on the busy lock forever
+    started = time.time()
+    try:
+        bridge._run_cli([sys.executable, '-B', '-c', 'import time\ntime.sleep(30)'], STATE_ROOT,
+                        dict(os.environ), timeout=1, stdin_text=payload)
+        check('a child that never reads its large message is killed by the timeout', False)
+    except bridge.BridgeError as e:
+        check('a child that never reads its large message is killed by the timeout',
+              'killed by bridge timeout' in str(e) and time.time() - started < 10, str(e))
 
 
 def test_opencode_metadata_names_the_calling_session() -> None:

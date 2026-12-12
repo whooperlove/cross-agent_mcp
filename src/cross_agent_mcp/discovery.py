@@ -56,8 +56,15 @@ def slugify_project_dir(cwd: str) -> str:
     return re.sub(r'[^a-zA-Z0-9]', '-', os.path.realpath(os.path.expanduser(cwd)))
 
 
-def _safe_mtime(path: str) -> float:
-    """A transcript can be rotated away mid-scan; treat that as infinitely old."""
+def _safe_mtime(path: Optional[str]) -> float:
+    """A transcript can be rotated away mid-scan; treat that as infinitely old.
+
+    `None` is not a missing file but a session with no transcript file of its own -
+    OpenCode keeps every session in one database - and reports as 0: a shared file's mtime
+    would say "this session moved" whenever any other one did.
+    """
+    if not path:
+        return 0.0
     try:
         return os.path.getmtime(path)
     except OSError:
@@ -442,7 +449,7 @@ def _parse_grok_session(summary_path: str,
     session_dir = os.path.dirname(summary_path)
     # The record inside says whose it is, and a folder whose name and record disagree answers for
     # a conversation nobody asked about - the same rule as a Codex rollout.
-    if not is_session_id(session_id) or os.path.basename(session_dir) != str(session_id).lower():
+    if not is_uuid_session_id(session_id) or os.path.basename(session_dir) != str(session_id).lower():
         return None
 
     transcript = os.path.join(session_dir, 'updates.jsonl')
@@ -547,23 +554,6 @@ def _opencode_connect() -> Optional[sqlite3.Connection]:
         return None
 
 
-def _opencode_activity_path() -> Optional[str]:
-    """The file whose writes mean "some OpenCode session said something".
-
-    There is no per-session transcript: the database is every session. The write-ahead log
-    is the file that changes while the service writes, so it is what a listing's
-    `time_updated` reporting watches - named after the configured database file, wherever
-    CROSS_AGENT_OPENCODE_DB points it. An inactivity *timeout* must not watch it: every
-    session writes there, so an unrelated one would reset the timer of a stuck turn;
-    `session_activity` reads this one session's own row instead.
-    """
-    database = os.path.expanduser(config.OPENCODE_DB_PATH)
-    for candidate in (database + '-wal', database):
-        if os.path.isfile(candidate):
-            return candidate
-    return None
-
-
 def _opencode_row_to_session(row: Any) -> Dict[str, Any]:
     """A `session_v2` row (id, directory, title, time_updated-ms) as a session dict."""
     session_id, directory, title, updated_ms = row
@@ -571,7 +561,9 @@ def _opencode_row_to_session(row: Any) -> Dict[str, Any]:
         'agent': config.AGENT_OPENCODE,
         'session_id': session_id,
         'cwd': directory,
-        'path': _opencode_activity_path(),
+        # no transcript file of its own to name: every session lives in the one database,
+        # and a shared file as `path` would stand in as this session's mtime in reports
+        'path': None,
         'origin': None,
         # OpenCode titles its sessions itself, from the first message, unless a human or the
         # bridge set one; nothing on disk tells the two apart. The title is still the name a
@@ -626,34 +618,35 @@ def list_opencode_sessions(scope: str, cwd: str, limit: int = 20,
 
 
 def session_activity(agent: str, session_id: Optional[str]) -> Optional[Tuple[Any, ...]]:
-    """A signature of how far one session's own history has moved, or None when unknown.
+    """A signature of how far one OpenCode session's own history has moved, or None.
 
-    An inactivity watch resets on this, so it has to answer for this session alone. For the
-    transcript-file agents that is one stat of the file; for OpenCode it is one read of the
-    session's own row - the database's shared write-ahead log would answer for every
-    session at once, and an unrelated one would keep a stuck turn alive.
+    An inactivity watch resets on this, so it has to answer for this session alone - the
+    database's shared write-ahead log would answer for every session at once, and an
+    unrelated one would keep a stuck turn alive. Subagent children count as this
+    session's own: their work moves their rows, not the parent's.
+
+    The transcript-file agents are not answered here at all. Their watch keeps the found
+    session's path for the whole run and stats it each round - microseconds - where
+    re-finding it per round would be a glob over the whole store.
     """
-    if not session_id:
+    if agent != config.AGENT_OPENCODE or not session_id:
         return None
     try:
-        if agent == config.AGENT_OPENCODE:
-            return _opencode_session_activity(session_id)
-        session = find_session(agent, session_id)
-        path = (session or {}).get('path')
-        if not path:
-            return None
-        stat = os.stat(path)
-        return (stat.st_size, stat.st_mtime_ns)
+        return _opencode_session_activity(session_id)
     except Exception as e:
         logger.debug(f'session_activity [exception]: {agent} {session_id} {e}')
         return None
 
 
 def _opencode_session_activity(session_id: str) -> Optional[Tuple[Any, ...]]:
-    """(session row updated, newest message time, highest message seq, newest part time).
+    """(session row updated, newest descendant row, highest message seq, newest part time).
 
     Every message and part a turn writes moves one of these, and nothing another session
-    writes does.
+    writes does. The descendants are the session's own subagents - a long task handed to
+    one moves its row, not the parent's, while the parent sits quiet between events; the
+    review asked exactly that, and the quiet stretches measured in this repository's own
+    subagent runs run about a minute: far under the inactivity timeout, but a longer task
+    would have tripped it without the children in the signature.
     """
     connection = _opencode_connect()
     if connection is None:
@@ -663,7 +656,8 @@ def _opencode_session_activity(session_id: str) -> Optional[Tuple[Any, ...]]:
             'SELECT s.time_updated, '
             '(SELECT COALESCE(MAX(m.seq), 0) FROM session_message m WHERE m.session_id = s.id), '
             '(SELECT COALESCE(MAX(m.time_updated), 0) FROM session_message m WHERE m.session_id = s.id), '
-            '(SELECT COALESCE(MAX(p.time_updated), 0) FROM session_part p WHERE p.session_id = s.id) '
+            '(SELECT COALESCE(MAX(p.time_updated), 0) FROM session_part p WHERE p.session_id = s.id), '
+            '(SELECT COALESCE(MAX(c.time_updated), 0) FROM session_v2 c WHERE c.parent_id = s.id) '
             'FROM session_v2 s WHERE s.id = ?',
             (session_id,),
         ).fetchone()
@@ -834,7 +828,9 @@ def find_session(agent: str, session_id: str) -> Optional[Dict[str, Any]]:
         # before the lowercase below: an OpenCode id is case-sensitive, and it is looked up in
         # the database rather than through a glob
         return _find_opencode_session(session_id) if is_opencode_session_id(session_id) else None
-    if not is_session_id(session_id):
+    if not is_uuid_session_id(session_id):
+        # the shape decides what is even looked up, and the four transcript agents name
+        # sessions by uuid; an OpenCode `ses_...` is not one of theirs to find
         return None
     session_id = session_id.lower()
 

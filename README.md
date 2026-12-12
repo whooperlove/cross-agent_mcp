@@ -180,12 +180,23 @@ Return traffic is delivered through that session's live editor transport. For Cl
 and Grok, this requires a panel. Copilot can also receive it on its caller's own verified
 SDK session while the chat is hidden; the exact binding and host ownership are checked again
 before dispatch. OpenCode's route is its background service: the reply is queued into the
-sender's session there — rendered by an open TUI, executed by the service alone when none is
-— so it lands even while the sender is mid-turn. Executed by the service is not a resume:
-the session's own runtime processes its inbox, exactly as Copilot's verified host route
-works, so it is not gated by `CROSS_AGENT_DISABLE_HEADLESS` (which refuses *started*
-processes, never message delivery into a running session). Return delivery never resumes a
-CLI or starts another SDK runtime.
+sender's session there, so it lands even while the sender is mid-turn. An open TUI renders
+the exchange; **with no TUI attached the service itself runs the reply's turn** — a queued
+prompt is a model turn, not only a delivery, which is what a reply wants and also why it is
+not a resume: no second process is pointed at the session, its own runtime takes its inbox,
+as Copilot's verified host route does.
+
+The service must already be running for any of it. `opencode api` starts a stopped
+service, and a probe that starts what it asks about is no probe, so the return route asks
+`opencode service status` first — the one question that starts nothing — and answers
+`return_panel_available_now: false` when it says stopped. Builds whose `service status`
+cannot answer (2.4.6 rejects one of the daemon flags and prints usage) fall back to the API
+probe that may start the service; under `CROSS_AGENT_DISABLE_HEADLESS` that fallback is not
+taken — unknown counts as stopped, keeping the setting's promise that nothing is started.
+Under that setting a reply that does find a running service is admitted with
+`resume: false`: it lands in the inbox without running a turn. A DELIVERY FAILED notice is
+admitted that way always — a notice nobody is waiting for should not spend one. Return
+delivery never resumes a CLI or starts another SDK runtime.
 
 When the sender has neither an available panel nor that verified Copilot return route:
 
@@ -298,7 +309,12 @@ No shim, extension or editor setting is needed. One background service
   TUI** on its own, the same way a panel shim renders a Claude or Codex exchange;
 - the reply to an OpenCode sender is queued back into its session through the same service
   (`POST /api/session/<id>/prompt`, delivery `queue`), so it lands even while the sender is
-  mid-turn, and shows up in the TUI when the turn ends;
+  mid-turn, and shows up in the TUI when the turn ends. The `opencode api` CLI takes
+  neither stdin nor a file for the body, so the reply text rides as one command-line
+  argument: it is visible in `ps` for the life of the call, non-ASCII is sent unescaped
+  (`ensure_ascii=False`) so a non-Latin reply is not grown sixfold, and a body past
+  100 KB — comfortably under the kernel's per-argument limit — is refused as never-landed
+  with the answer readable through `bridge_status` instead of arriving cut;
 - there is never a second writer: `opencode run` and the TUI are both clients of the one
   service, which serialises everything through the session inbox.
 
@@ -769,6 +785,101 @@ Without this distinction, a session in another window would fall back to a headl
 
 `CROSS_AGENT_UI_HOOK` selects the behavior — `auto` (default: use it if present, fall back to CLI otherwise), `off` (always CLI), `require` (fail instead of silently falling back if the panel can't be found).
 
+#### Never starting a headless CLI
+
+`require` only refuses a send that **names no session** (or a new conversation no panel can open).
+A session named by `session_id` (or by a pin) that no panel holds is resolved from the session store and resumed over the CLI — a second
+writer beside the editor's own panel, which stops taking instructions into that session while
+the turn runs. To rule that out entirely, set `CROSS_AGENT_DISABLE_HEADLESS=1`.
+
+With it set, a send is delivered into a session an editor panel holds, or it is **refused with
+nothing sent**: no CLI is started, nothing is queued and no hop is spent, and the error says
+which session no panel holds. It is enforced twice — `send_message` refuses before anything is
+queued, and `_run_cli`, the one place a peer CLI is ever started, refuses again, so no route
+(a pin, discovery, a stale resolution) can step around it. `bridge_status` reports
+`settings.disable_headless`.
+
+Each client runs its own server, so set it in **every** registration — the Claude Code one and
+the Codex one — for it to guard sends made from both sides. Anything not open in a panel is
+unreachable while it is on: open the conversation in its panel first, or leave the setting off
+for that run. `CROSS_AGENT_UI_HOOK=off` together with it refuses every send.
+
+#### When a panel's socket stops answering
+
+A shim talks to the bridge over a unix socket, and a unix socket is an endpoint of **one
+kernel**. So the socket is kept on storage local to the machine, not in `~/.cross-agent` — which
+an installation may keep on a network filesystem shared by several nodes (an HPC login node with
+an NFS home directory, say). Only the *registration* stays in the shared state tree: `~/.cross-agent/panels/<agent>-<node>-<pid>.json`
+(the node is a short tag of the kernel it runs on, so two nodes' pids never share a file), saying which shim,
+which kernel, which sessions and where the socket is.
+
+| | |
+|---|---|
+| Socket directory | `CROSS_AGENT_RUNTIME_DIR`, else `$XDG_RUNTIME_DIR/cross-agent`, else `/tmp/cross-agent-<uid>` |
+| Permissions | the directory is `0700` and must be a real directory of your own — a symlink, a file or someone else's directory is refused, never `chmod`-ed — and the socket is `0600` |
+| Fallback | if the directory cannot be used, the shim tries `/tmp/cross-agent-<uid>`, then a directory in your own temp dir, and last `~/.cross-agent/panels` (where sockets used to live), and rewrites its registration to say where it listens. A shim that cannot bind anywhere is still registered with the sessions it holds, so it is never mistaken for a closed panel |
+
+**The shim repairs its own listener.** A listener once stayed alive — blocked in `accept()`, its
+pathname still present — while every connect to that pathname was refused. The shim, its agent
+and its registration all looked healthy and the bridge silently lost the route. Neither the
+file nor the pid says whether the transport works, so every few seconds a shim connects to its
+*own* socket path and expects its own instance id back. If it does not get it, it rebuilds
+**only the listener** — same path, a recreated directory, or the fallback directory. The
+agent, its conversations and every turn already accepted are untouched, so a bridge that comes
+back finds them where it left them; no window reload is needed. Repairs are logged in
+`~/.cross-agent/logs/shim-<agent>.log`.
+
+A listener that has requests **queued and not yet accepted** is busy, not broken, and is left
+alone: a full queue refuses (macOS) or stalls (Linux) a connect just like a dead pathname does,
+and replacing the listener would reset every request waiting in it. A dead pathname has nothing
+queued, since nobody can reach it. A registration written by the shim of pull request #29, which
+names its machine `hostname`, is told apart from this node's like any other.
+
+**An unreachable panel is not a closed panel.** Before, a shim whose socket did not answer was
+skipped, and its session fell through to a headless resume — a second writer, which the panel
+that still held the thread rejected with `thread already has an active writer`. Now:
+
+- A registration is dropped only when its **process is gone**. A live process with no socket
+  stays registered, and `bridge_status` lists it under
+  `ide_panels.<agent>.unreachable_panels` with the sessions it holds and the error.
+- A message for a session such a panel holds **waits for the repair** (up to 20 s) and then goes
+  through the panel as usual. If the panel stays unreachable the send is **refused with nothing
+  sent** — and no CLI is started. The same wait protects an answer on its way back to a sender
+  whose panel is mid-repair, and a send or an `await` already under way rides out a rebuild:
+  nothing is sent twice, because an unreachable socket means nothing left.
+- A panel whose status call answers with an error counts the same as one that does not answer:
+  its process is alive and has the conversation open.
+- A session that only *discovery* chose (nothing named it) is never delivered into a panel of
+  another window because it was waited for; that stays reserved for sessions named in `session_id`.
+- A send that names **no** session still picks among the panels that answer. While the focused
+  tab's panel is mid-repair (a few seconds), that is another tab's conversation — one more
+  reason to pass `session_id` for anything that is not you watching the screen.
+- A panel process that does not list its sessions — a shim started before this existed — is
+  never assumed to hold one: nothing is known about what it holds, so nothing is blocked.
+- A registration whose pid has since been given to another process (a killed shim, a reboot)
+  is told apart by the process's age and removed, so it cannot hold a session hostage.
+
+**Registrations of other machines are ignored.** A shared home directory carries every node's
+registrations, and a pid or a socket path means something only to the kernel that issued it. A
+registration records the boot id of the kernel it runs on (`/proc/sys/kernel/random/boot_id`, or
+`kern.bootsessionuuid` on macOS) and the hostname. A record whose boot id is not this kernel's
+— another node's, or one left by an earlier boot of this machine — is skipped before its pid or
+socket is interpreted, and is never deleted: the pid that looks dead here may be alive over
+there. The boot id decides, not the hostname, because a laptop's hostname follows the network it
+is on; the hostname only decides where no boot id can be read. A record written before either
+was recorded is read as it always was.
+
+**Upgrading.** A shim keeps running the code it was started with, so a panel opened before this
+change has no watchdog, keeps its socket in `~/.cross-agent/panels`, and does not list its
+sessions — nothing is assumed about what it holds, and it is not repaired. Reloading the editor
+window (or reopening the panel) starts one that is. An older bridge on another node that shares the
+home directory removes a registration whose socket path it cannot see; a current shim writes it
+again within a few seconds.
+
+> [!WARNING]
+> The shim is a process wedged between the extension and the agent. It can break when the extension updates, and `chatgpt.cliExecutable` is an application-scoped setting the extension itself marks "DEVELOPMENT ONLY."
+> To revert, delete that setting line and reload the window.
+
 ### Status check
 
 ```bash
@@ -1007,6 +1118,7 @@ Nothing comes back from the turn that reads a reply: the bridge relays answers t
 | `CROSS_AGENT_CLAUDE_BIN` / `CROSS_AGENT_CODEX_BIN` / `CROSS_AGENT_GROK_BIN` | `claude` / `codex` / `grok` | CLI path. `grok` falls back to `~/.grok/bin/grok` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
 | `CROSS_AGENT_OPENCODE_BIN` | `opencode` | OpenCode CLI path. Falls back to `~/.opencode/bin/opencode` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
 | `CROSS_AGENT_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | OpenCode's session database, read-only for discovery |
+| `CROSS_AGENT_OPENCODE_DATA_DIR` | `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode` | Where the database default (and any other OpenCode state) is looked up |
 | `CROSS_AGENT_OPENCODE_MODEL` | (unset) | `-m` for OpenCode runs (`provider/model#variant`) |
 | `CROSS_AGENT_OPENCODE_AUTO` | (unset) | `1` passes `--auto` to `opencode run`: auto-approve permissions not explicitly denied. The same warning as Claude's `bypassPermissions` applies |
 | `CROSS_AGENT_GROK_NAMES_DB` | (the editor's `state.vscdb`) | Where the Grok VS Code extension's conversation names are read from, `:`-separated if several |
@@ -1179,16 +1291,19 @@ every worker exit; `~/.cross-agent/fronts/<pid>.json` holds each running front's
   generated title, and that name is then refused with both candidates listed rather than
   guessed at. For anything automated, address OpenCode sessions by their `ses_...` id, or pin
   them.
-- **An OpenCode reply can start a turn nobody watches.** Replies to an OpenCode sender are
-  queued into its session through the background service, which executes them even when no
-  TUI has the session open. If that turn needs a permission, there is no client to answer it:
-  the service auto-rejects (same rule as a headless run) and the turn carries on. Open a TUI
-  on the session to watch it happen.
-  This is intended rather than an oversight: the service executing a queued message is the
-  session's own runtime at work — no process is started, no credential is forwarded — the
-  same standing the Copilot SDK route has, which is why `CROSS_AGENT_DISABLE_HEADLESS` does
-  not gate it either: it refuses a *started* headless agent, never delivery into a session
-  that is already running.
+- **An OpenCode reply is a model turn, and the service runs it even with no TUI open.**
+  Replies to an OpenCode sender are queued into its session through the background
+  service, which resumes the agent over the message whether or not a TUI is attached; if
+  that turn needs a permission, the service auto-rejects it (the headless rule) and the
+  turn carries on. This is intended: the session's own runtime processes its inbox — no
+  process is started, no credential forwarded — the same standing as the Copilot SDK
+  route. The service must already be running for the reply to land
+  ([Return traffic needs a panel](#return-traffic-needs-a-panel)); a stopped one is not
+  started by the probe. A DELIVERY FAILED notice, and any reply while
+  `CROSS_AGENT_DISABLE_HEADLESS` is set, is admitted with `resume: false` — delivered
+  into the inbox without a turn. Sending **to** OpenCode is another matter: it spawns
+  `opencode run`, so under `CROSS_AGENT_DISABLE_HEADLESS` every `send_to_opencode` is
+  refused with nothing sent.
 - **Grok loads project files only from a folder it trusts.** The user-level `~/.claude/CLAUDE.md`
   is read whatever the folder, but a project's own `CLAUDE.md` / `AGENTS.md`, its skills, hooks and
   MCP servers are loaded only after the folder has been trusted (`grok --trust` once inside it, or
