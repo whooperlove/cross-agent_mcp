@@ -290,7 +290,7 @@ def read_status(shim: Dict[str, Any]) -> Dict[str, Any]:
             return copilot_transport.request(shim, {'op': 'status'}, CONNECT_TIMEOUT_SECONDS)
         if shim.get('transport') == 'opencode-api':
             from . import opencode
-            info = opencode.service_info()
+            info = opencode.service_info(probe_unknown=False)
             if info is None:
                 return {'ok': False, 'is_unreachable': True,
                         'error': 'the OpenCode background service could not be reached'}
@@ -366,9 +366,9 @@ def is_return_available(shim: Dict[str, Any], session_id: str) -> bool:
         presence = read_presence(shim, session_id)
         return bool(presence.get('ok') and (
             presence.get('is_open_in_panel') or presence.get('is_caller_runtime_available')))
-    if shim.get('transport') == 'opencode-api':
-        from . import opencode
-        return opencode.session_exists(session_id)
+    # an opencode-api route needs no re-availability check here: it is built in the
+    # bridge's _return_shim, which has asked the service gate and the session already and
+    # returns before this can be reached for one
     return True
 
 
@@ -559,6 +559,13 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
                         'error': 'an OpenCode delivery needs its session id'}
             # an admission call, not a turn: the short cap is the whole point, since a stuck
             # CLI here holds the worker, the busy lock, and - worst case - a service startup
+            # the route was resolved when the job was built, and this attempt may be
+            # minutes later - a reply that waited on the busy lock while the service was
+            # stopped would otherwise be posted into a service the post itself starts
+            if opencode.service_status() is False:
+                return {'ok': False, 'accepted': False,
+                        'error': 'the OpenCode background service has stopped since the '
+                                 'route was resolved; nothing was sent'}
             return opencode.send_prompt(
                 session_id, text, opencode.API_TIMEOUT_SECONDS,
                 resume=shim.get('resume', True), prompt_id=prompt_id)

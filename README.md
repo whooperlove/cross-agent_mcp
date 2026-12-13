@@ -785,6 +785,9 @@ Without this distinction, a session in another window would fall back to a headl
 
 `CROSS_AGENT_UI_HOOK` selects the behavior — `auto` (default: use it if present, fall back to CLI otherwise), `off` (always CLI), `require` (fail instead of silently falling back if the panel can't be found).
 
+For Copilot, `auto` and `require` use its existing Agent Host endpoint; `off` refuses delivery
+because there is no CLI fallback.
+
 #### Never starting a headless CLI
 
 `require` only refuses a send that **names no session** (or a new conversation no panel can open).
@@ -1117,7 +1120,7 @@ Nothing comes back from the turn that reads a reply: the bridge relays answers t
 | `CROSS_AGENT_CODEX_MODEL` / `CROSS_AGENT_CLAUDE_MODEL` / `CROSS_AGENT_GROK_MODEL` | (unset) | Force a specific model |
 | `CROSS_AGENT_CLAUDE_BIN` / `CROSS_AGENT_CODEX_BIN` / `CROSS_AGENT_GROK_BIN` | `claude` / `codex` / `grok` | CLI path. `grok` falls back to `~/.grok/bin/grok` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
 | `CROSS_AGENT_OPENCODE_BIN` | `opencode` | OpenCode CLI path. Falls back to `~/.opencode/bin/opencode` when the PATH does not have it — an editor started from the Dock does not read a shell profile |
-| `CROSS_AGENT_OPENCODE_DB` | `~/.local/share/opencode/opencode.db` | OpenCode's session database, read-only for discovery |
+| `CROSS_AGENT_OPENCODE_DB` | `<OpenCode data dir>/opencode.db` — the data dir is `CROSS_AGENT_OPENCODE_DATA_DIR`, else `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode` | OpenCode's session database, read-only for discovery |
 | `CROSS_AGENT_OPENCODE_DATA_DIR` | `$XDG_DATA_HOME/opencode`, else `~/.local/share/opencode` | Where the database default (and any other OpenCode state) is looked up |
 | `CROSS_AGENT_OPENCODE_MODEL` | (unset) | `-m` for OpenCode runs (`provider/model#variant`) |
 | `CROSS_AGENT_OPENCODE_AUTO` | (unset) | `1` passes `--auto` to `opencode run`: auto-approve permissions not explicitly denied. The same warning as Claude's `bypassPermissions` applies |

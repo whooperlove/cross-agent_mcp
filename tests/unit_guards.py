@@ -51,7 +51,7 @@ os.environ.pop('CROSS_AGENT_DISABLE_HEADLESS', None)
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))) + '/src')
 
-from cross_agent_mcp import bridge, config, discovery, opencode, outbox, panel, registry, server  # noqa: E402
+from cross_agent_mcp import bridge, config, discovery, opencode, outbox, panel, registry, server, uihook  # noqa: E402
 
 
 FAILURES = []
@@ -9343,6 +9343,26 @@ def test_opencode_sessions_come_from_the_service_database() -> None:
         check("a subagent's write moves the parent's watch, though only its own row changed",
               discovery.session_activity('opencode', 'ses_MainKsZ046pI3') != activity,
               str(discovery.session_activity('opencode', 'ses_MainKsZ046pI3')))
+        after_child = discovery.session_activity('opencode', 'ses_MainKsZ046pI3')
+
+        # the term is children, not any other session: bump the existing child's row again
+        # and the watch moves with it; bump an unrelated top-level session's row and it
+        # does not - a query over any non-self session would pass the earlier check
+        writer = sqlite3_module.connect(path)
+        try:
+            writer.execute('UPDATE session_v2 SET time_updated = ? WHERE id = ?',
+                           (now_ms + 20_000, 'ses_ChildOfMain'))
+            writer.execute('UPDATE session_v2 SET time_updated = ? WHERE id = ?',
+                           (now_ms + 21_000, 'ses_OtherDir00003'))
+            writer.commit()
+        finally:
+            writer.close()
+        moved_child = discovery.session_activity('opencode', 'ses_MainKsZ046pI3')
+        check('the child term follows the child row it reads',
+              moved_child != after_child and moved_child[-1] == now_ms + 20_000,
+              str(moved_child))
+        check('and an unrelated top-level session still does not move it',
+              moved_child == discovery.session_activity('opencode', 'ses_MainKsZ046pI3'))
         check('a session that is not in the store has no activity to watch',
               discovery.session_activity('opencode', 'ses_NoneAnywhere') is None)
         check('and the transcript-file agents are no business of the database read',
@@ -9522,9 +9542,25 @@ def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
               answer.get('accepted') is False and 'exited 1' in answer.get('error', ''),
               str(answer))
 
+        subprocess_module.run = happy_cli
+        calls_before = len(seen_bodies)
         answer = opencode.send_prompt('ses_Good', 'x' * 120_000, timeout=1)
         check('a body past the argument limit is refused before the CLI runs',
-              answer.get('accepted') is False and len(seen_bodies) == 2, str(answer))
+              answer.get('accepted') is False and len(seen_bodies) == calls_before
+              and 'bytes, past the' in answer.get('error', '')
+              and '120' in answer.get('error', ''), str(answer))
+
+        # a reply cut mid-character carries a lone surrogate: it escapes rather than
+        # raising where the answer was built, and non-ASCII otherwise travels unescaped
+        answer = opencode.send_prompt('ses_Good', 'cut mid \ud83d', timeout=1,
+                                      prompt_id='msg_req_9_reply')
+        check('a lone surrogate falls back to the escaped form and is still delivered',
+              answer.get('ok') is True
+              and '\\ud83d' in seen_bodies[-1], str(answer))
+        answer = opencode.send_prompt('ses_Good', '프록시에서 온 답장', timeout=1)
+        check('non-ASCII travels unescaped, six times smaller than the escapes',
+              answer.get('ok') is True and '프록시에서 온 답장' in seen_bodies[-1],
+              seen_bodies[-1])
 
         check('a malformed session id never reaches the CLI',
               opencode.send_prompt('not-an-id', 'hi').get('accepted') is False)
@@ -9540,7 +9576,11 @@ def test_an_opencode_api_reply_is_read_for_what_it_is() -> None:
                     command, 0, stdout=word + '\n', stderr='')
             return status_cli
 
-        for word, expected in (('running', True), ('stopped', False), ('broken', None)):
+        # the literal answers real builds print: the service URL when running (2.5.1),
+        # the word `stopped` when not (2.5.1), usage and a non-zero exit when it cannot
+        # answer at all (2.4.6)
+        for word, expected in (('http://127.0.0.1:49374', True), ('stopped', False),
+                               ('broken', None)):
             subprocess_module.run = status_cli_for(word)
             check(f'service status reads `{word}` as '
                   + ('running' if expected else 'stopped' if expected is False else 'unknown'),
@@ -9633,6 +9673,54 @@ def test_opencode_metadata_names_the_calling_session() -> None:
         check('and the Copilot caller binding refuses it', False)
     except bridge.BridgeError:
         check('and the Copilot caller binding refuses it', True)
+
+
+def test_a_notice_to_an_opencode_sender_is_admitted_without_running_a_turn() -> None:
+    """A queued prompt to the service runs a model turn by default, which is what a reply
+    wants. A notice - DELIVERY FAILED, or the progress note of a long turn - is nobody's
+    waiting answer, and the route that carries it must not spend a turn on it, however the
+    job reached that route: the builder, or the re-resolve before a retry, both name their
+    kind to the same branch."""
+    original = opencode.return_route
+    try:
+        opencode.return_route = lambda sid: {
+            'agent': config.AGENT_OPENCODE, 'transport': 'opencode-api', 'pid': 1}
+
+        shim = bridge._return_shim(config.AGENT_OPENCODE, 'ses_Sender', 'req_1_aaaaaa',
+                                   'the notice')
+        check('a notice route is marked to admit without resuming the agent',
+              shim is not None and shim.get('resume') is False, str(shim))
+        shim = bridge._return_shim(config.AGENT_OPENCODE, 'ses_Sender', 'req_1_aaaaaa',
+                                   outbox.KIND_NOTICE)
+        check('and so is the kind a re-resolve passes, for the retry of the same notice',
+              shim is not None and shim.get('resume') is False, str(shim))
+        shim = bridge._return_shim(config.AGENT_OPENCODE, 'ses_Sender', 'req_1_aaaaaa',
+                                   outbox.KIND_PROGRESS)
+        check('a progress notice too, though it asks for nothing back',
+              shim is not None and shim.get('resume') is False, str(shim))
+        shim = bridge._return_shim(config.AGENT_OPENCODE, 'ses_Sender', 'req_1_aaaaaa',
+                                   'the answer')
+        check('while an answer keeps its turn - it is the reply the sender is waiting for',
+              shim is not None and 'resume' not in shim, str(shim))
+
+        # the stale-route re-check: a service that stopped under a reply waiting on the
+        # busy lock is never-landed, not restarted by the post that would deliver it
+        real_status, real_prompt = opencode.service_status, opencode.send_prompt
+        prompted = []
+        opencode.service_status = lambda: False
+        opencode.send_prompt = lambda *a, **kw: prompted.append(a) or {'ok': True}
+        try:
+            answer = uihook.send('text', {'transport': 'opencode-api'}, 'ses_Sender', 10)
+            check('a service that stopped meanwhile is never-landed, not restarted',
+                  answer.get('accepted') is False and not prompted, str(answer))
+            opencode.service_status = lambda: True
+            answer = uihook.send('text', {'transport': 'opencode-api'}, 'ses_Sender', 10)
+            check('and one that is still running gets the prompt',
+                  prompted and answer.get('ok') is True, str(answer))
+        finally:
+            opencode.service_status, opencode.send_prompt = real_status, real_prompt
+    finally:
+        opencode.return_route = original
 
 
 def run_all() -> None:
@@ -9871,6 +9959,7 @@ def run_all() -> None:
     test_an_opencode_api_reply_is_read_for_what_it_is()
     test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole()
     test_opencode_metadata_names_the_calling_session()
+    test_a_notice_to_an_opencode_sender_is_admitted_without_running_a_turn()
 
 if __name__ == '__main__':
     # The delivery directory used to be redirected here on its own, because finished jobs left

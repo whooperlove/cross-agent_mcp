@@ -639,14 +639,17 @@ def session_activity(agent: str, session_id: Optional[str]) -> Optional[Tuple[An
 
 
 def _opencode_session_activity(session_id: str) -> Optional[Tuple[Any, ...]]:
-    """(session row updated, newest descendant row, highest message seq, newest part time).
+    """(session row updated, highest message seq, newest message time, newest part time,
+    newest direct child row).
 
     Every message and part a turn writes moves one of these, and nothing another session
-    writes does. The descendants are the session's own subagents - a long task handed to
-    one moves its row, not the parent's, while the parent sits quiet between events; the
-    review asked exactly that, and the quiet stretches measured in this repository's own
-    subagent runs run about a minute: far under the inactivity timeout, but a longer task
-    would have tripped it without the children in the signature.
+    writes does. The last entry is the session's own direct subagent children - a long
+    task handed to one moves its row, not the parent's, while the parent sits quiet
+    between events; the review asked exactly that, and the quiet stretches measured in
+    this repository's own subagent runs run about a minute: far under the inactivity
+    timeout, but a longer task would have tripped it without the children in the
+    signature. (Subagent depth is 1 by default; a nested chain would only move its own
+    parent's row, which a top-level turn reads only through its own children.)
     """
     connection = _opencode_connect()
     if connection is None:
@@ -1402,7 +1405,10 @@ def peer_progress(agent: str, session_id: str, after: Optional[float] = None,
         'unmatched_turn_at': unmatched['written_at'] if unmatched else None,
         'is_working': is_working,
         'last_turn_finished_at': turns[0]['written_at'] if turns else None,
-        'transcript_mtime': _safe_mtime(session['path']),
+        # an OpenCode session has no transcript file of its own; its row's time_updated
+        # says when it last moved, where the epoch would say nothing
+        'transcript_mtime': (_safe_mtime(session.get('path')) if session.get('path')
+                             else float(session.get('mtime') or 0.0)),
     }
 
 

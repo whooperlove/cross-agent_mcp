@@ -124,15 +124,20 @@ def service_status() -> Optional[bool]:
         return None
     if completed.returncode != 0:
         return None
-    answer = (completed.stdout or '').lower()
-    if 'running' in answer and 'stopped' not in answer:
+    answer = (completed.stdout or '').strip()
+    if answer.startswith(('http://', 'https://')):
+        # what a running 2.5.1 prints: the service URL, and never the word running
         return True
-    if 'stopped' in answer:
+    lowered = answer.lower()
+    if 'stopped' in lowered:
         return False
+    if 'running' in lowered:
+        return True
     return None
 
 
-def service_info(refresh: bool = False) -> Optional[Dict[str, Any]]:
+def service_info(refresh: bool = False,
+                 probe_unknown: bool = True) -> Optional[Dict[str, Any]]:
     """Whether the background service is reachable, and what it says about itself.
 
     Cached: this is asked once per send (the receipt's return-route probe) and once more when
@@ -140,27 +145,32 @@ def service_info(refresh: bool = False) -> Optional[Dict[str, Any]]:
 
     A stopped service is not started by asking about it: `service status` answers first,
     and only a running one is asked for its info. A build whose `service status` cannot
-    answer (None) falls back to the API probe - which does start a stopped service, and is
-    refused under CROSS_AGENT_DISABLE_HEADLESS, where starting anything is exactly what is
-    being refused - so on those builds a stopped service stays stopped at the cost of the
-    return route refusing until the service is up.
+    answer (2.4.6) is unknown, and unknown is settled one of two ways: by a delivery about
+    to hand the service a message (the default - `opencode api` starts the service it
+    posts to, and a send has already decided to run a turn), or not at all
+    (`probe_unknown=False`, for the read-only callers, where a status tool that starts
+    what it reports on is wrong whichever way the service answers). Under
+    CROSS_AGENT_DISABLE_HEADLESS the probe is never taken, whatever the caller wants:
+    starting anything is exactly what the setting refuses, so unknown counts as stopped.
     """
     global _info_cached_at, _info_cache
     if not refresh and _info_cache is not None and time.time() - _info_cached_at < INFO_CACHE_SECONDS:
         return _info_cache
 
-    status = service_status()
-    if status is False:
-        info = None
-    elif status is True:
+    def _probe() -> Optional[Dict[str, Any]]:
         reply = _api('get', '/api/info', timeout=5)
-        info = reply if reply is not None and not reply.get('api_error') else None
-    elif config.DISABLE_HEADLESS:
-        # unknown state, and finding out the usual way would start something
+        return reply if reply is not None and not reply.get('api_error') else None
+
+    status = service_status()
+    if status is True:
+        info = _probe()
+    elif status is False:
+        info = None
+    elif not probe_unknown or config.DISABLE_HEADLESS:
+        # unknown stays unknown: finding out the usual way would start something
         info = None
     else:
-        reply = _api('get', '/api/info', timeout=5)
-        info = reply if reply is not None and not reply.get('api_error') else None
+        info = _probe()
     _info_cached_at, _info_cache = time.time(), info
     return info
 
@@ -244,11 +254,18 @@ def send_prompt(session_id: str, text: str,
     if prompt_id:
         body['id'] = prompt_id
     # ensure_ascii=False keeps non-ASCII what it is: the escapes would grow a non-Latin
-    # reply about sixfold and reach the argument limit at a fifth of the characters
-    data = json.dumps(body, ensure_ascii=False)
-    if len(data.encode('utf-8')) > PROMPT_BODY_LIMIT_BYTES:
+    # reply about sixfold and reach the argument limit at a fifth of the characters.
+    # A reply cut mid-character can carry a lone surrogate, which no encoding accepts;
+    # it falls back to the escaped form rather than raising where the answer is built
+    try:
+        data = json.dumps(body, ensure_ascii=False)
+        size = len(data.encode('utf-8'))
+    except UnicodeEncodeError:
+        data = json.dumps(body, ensure_ascii=True)
+        size = len(data.encode('ascii'))
+    if size > PROMPT_BODY_LIMIT_BYTES:
         return {'ok': False, 'accepted': False,
-                'error': f'the message is {len(data.encode("utf-8"))} bytes, past the '
+                'error': f'the message is {size} bytes, past the '
                 f'{PROMPT_BODY_LIMIT_BYTES} the CLI can carry as one argument. Nothing '
                 'was sent; the answer, if one is written, is read with '
                 'bridge_status(delivery_id=...).'}

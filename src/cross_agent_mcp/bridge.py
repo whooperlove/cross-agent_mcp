@@ -1540,9 +1540,13 @@ def _return_shim(agent: str, session_id: str, delivery_id: str,
                         f'{session_id} has no reachable OpenCode service holding it; not '
                         'resuming it')
             return route
-        if config.DISABLE_HEADLESS:
-            # the setting refuses *running* anything: the reply says what it has to and no
-            # more, admitted to the inbox without a model turn
+        # a notice never runs a turn, whichever route the job took to get here: the build
+        # that made it, a re-resolve before a retry, or this path itself all land in this
+        # branch, because the kind travels with the call. The setting refuses *running*
+        # anything, so what it admits says what it has to and no more.
+        if config.DISABLE_HEADLESS or (isinstance(what, str) and what.endswith('notice')):
+            # 'the notice' from the builders, 'failure-notice'/'progress-notice' as the
+            # kind a re-resolve passes - one suffix covers every way in
             route['resume'] = False
         return route
 
@@ -2328,10 +2332,16 @@ def _headless_refusal(target_agent: str, target_id: Optional[str], is_new_sessio
     if not uihook.is_enabled():
         hook = (' CROSS_AGENT_UI_HOOK=off also keeps every panel out of reach, so with both set '
                 'every send is refused.')
+    if target_agent == config.AGENT_OPENCODE:
+        remedy = ('Start the OpenCode background service and open the conversation in a TUI '
+                  '(open TUIs render a bridged turn; the service alone is not enough under '
+                  'this setting), or send without the setting.')
+    else:
+        remedy = ('Open that conversation in its panel (list_agent_sessions shows which '
+                  'sessions are open) and send again.')
     return (f'{config.ENV_DISABLE_HEADLESS} is set, so the bridge never starts a headless '
-            f'{target_agent} CLI, and {what}. Nothing was sent and no hop was spent. Open that '
-            f'conversation in its panel (list_agent_sessions shows which sessions are open) '
-            f'and send again.{hook}')
+            f'{target_agent} CLI, and {what}. Nothing was sent and no hop was spent. '
+            f'{remedy}{hook}')
 
 
 def send_message(target_agent: str, message: str, session_id: Optional[str] = None,

@@ -557,7 +557,8 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
         if name == config.AGENT_OPENCODE:
             # OpenCode's live route is its background service, not a panel: it serves every
             # session it holds, open TUI or not, and is what return traffic is queued through
-            info = (await _run_blocking(opencode.service_info)
+            info = (await _run_blocking(
+                lambda: opencode.service_info(refresh=True, probe_unknown=False))
                     if uihook.is_enabled() else None)
             entry['service'] = ({'reachable': True, 'pid': info.get('pid'),
                                  'version': info.get('version')}
