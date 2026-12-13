@@ -2333,9 +2333,12 @@ def _headless_refusal(target_agent: str, target_id: Optional[str], is_new_sessio
         hook = (' CROSS_AGENT_UI_HOOK=off also keeps every panel out of reach, so with both set '
                 'every send is refused.')
     if target_agent == config.AGENT_OPENCODE:
-        remedy = ('Start the OpenCode background service and open the conversation in a TUI '
-                  '(open TUIs render a bridged turn; the service alone is not enough under '
-                  'this setting), or send without the setting.')
+        # nothing in the bridge looks at TUIs for an OpenCode target, and it never gets
+        # a panel route: under the setting every send_to_opencode is refused whatever
+        # the service or a TUI is doing, so only the last part is advice
+        remedy = ('A send to OpenCode always starts an `opencode run`, so this setting '
+                  'refuses it whatever the state of the service or a TUI; send without '
+                  'the setting to deliver this message.')
     else:
         remedy = ('Open that conversation in its panel (list_agent_sessions shows which '
                   'sessions are open) and send again.')
