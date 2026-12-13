@@ -1614,7 +1614,12 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
             logger.info(f'_requested_session_id [resolved by name]: '
                         f'{session_id!r} -> {named["session_id"]}')
             return named['session_id'], session_id
-        if discovery.is_session_id(session_id):
+        # the target's own shape decides which branch this is: a widened check here sent
+        # claude with a `ses_...` id down the id branch and lost the uuid hint `main` gave
+        id_check = (discovery.is_opencode_session_id
+                    if target_agent == config.AGENT_OPENCODE else
+                    discovery.is_uuid_session_id)
+        if id_check(session_id):
             raise BridgeError(
                 f'no {target_agent} session has the id {session_id!r}. Nothing was sent and no '
                 'session was created. Use list_agent_sessions to see what exists.')
@@ -2230,6 +2235,14 @@ def _own_session_id(sender_agent: str) -> Optional[str]:
     declared = _declared_session(sender_agent) or _host_declared_session(sender_agent)
     if declared:
         return declared
+
+    if sender_agent == config.AGENT_OPENCODE:
+        # no metadata and no declared session: whatever the process tree said, this is not
+        # an OpenCode call - a real one always carries ai.opencode/sessionID, and a run the
+        # bridge started carries ENV_SELF_SESSION. Guessing the most recently active
+        # OpenCode session in the directory would make some unrelated session the reply
+        # address, so the answer stays readable through bridge_status instead.
+        return None
 
     if uihook.is_enabled():
         own = uihook.find_own_session(sender_agent)

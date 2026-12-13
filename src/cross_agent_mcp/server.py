@@ -542,18 +542,29 @@ async def bridge_status(cwd: Optional[str] = None, scope: Optional[str] = None,
 
     panels: Dict[str, Any] = {}
     for name in config.AGENTS:
-        sessions = (await _run_blocking(uihook.find_live_sessions, name)
-                    if uihook.is_enabled() else [])
-        foreign = (await _run_blocking(uihook.find_foreign_sessions, name)
-                   if uihook.is_enabled() else [])
-        unreachable = (await _run_blocking(uihook.unreachable_shims, name)
-                       if uihook.is_enabled() and name != config.AGENT_COPILOT else [])
-        entry = {
-            'selected_session_id': sessions[0]['session_id'] if sessions else None,
-            'open_sessions': [_describe_panel_session(s) for s in sessions],
-            'other_window_sessions': [_describe_panel_session(s) for s in foreign],
-            'unreachable_panels': [_describe_unreachable_panel(s) for s in unreachable],
-        }
+        if name == config.AGENT_OPENCODE:
+            # OpenCode has no shims: the three panel lookups each read the registry for a
+            # set that is always empty, and every bridge_status call, for every user of the
+            # four older agents, paid for it. Its live route is the service, reported below.
+            entry = {
+                'selected_session_id': None,
+                'open_sessions': [],
+                'other_window_sessions': [],
+                'unreachable_panels': [],
+            }
+        else:
+            sessions = (await _run_blocking(uihook.find_live_sessions, name)
+                        if uihook.is_enabled() else [])
+            foreign = (await _run_blocking(uihook.find_foreign_sessions, name)
+                       if uihook.is_enabled() else [])
+            unreachable = (await _run_blocking(uihook.unreachable_shims, name)
+                           if uihook.is_enabled() and name != config.AGENT_COPILOT else [])
+            entry = {
+                'selected_session_id': sessions[0]['session_id'] if sessions else None,
+                'open_sessions': [_describe_panel_session(s) for s in sessions],
+                'other_window_sessions': [_describe_panel_session(s) for s in foreign],
+                'unreachable_panels': [_describe_unreachable_panel(s) for s in unreachable],
+            }
         if name == config.AGENT_OPENCODE:
             # OpenCode's live route is its background service, not a panel: it serves every
             # session it holds, open TUI or not, and is what return traffic is queued through
@@ -664,7 +675,7 @@ async def pin_agent_session(
     cwd: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Args:
-    agent: 'claude', 'codex', 'grok' or 'copilot'.
+    agent: 'claude', 'codex', 'grok', 'copilot' or 'opencode'.
     session_id: Session/thread id - or the conversation name - to pin. Empty removes the pin.
     cwd: Working directory the pin applies to.
     """

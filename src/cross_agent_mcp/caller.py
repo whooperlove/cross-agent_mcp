@@ -90,8 +90,13 @@ def detect_caller() -> Dict[str, Any]:
         pid = info['ppid']
 
     # The SDK can be embedded in a generically named host. Another identified agent
-    # takes precedence over an inherited Copilot variable (e.g. Codex started by Copilot).
-    if agent is None and os.environ.get(config.ENV_COPILOT_SESSION):
+    # takes precedence over an inherited Copilot variable (e.g. Codex started by Copilot) -
+    # except OpenCode, whose *name* is what any process started under the OpenCode editor
+    # carries in its ancestry (a shell in OpenCode's terminal, a child of that shell), while
+    # the variable is a host-owned identity. A genuine OpenCode MCP client need not be told
+    # apart here: bridge.py takes its reply address from the metadata the call carries, and
+    # treats a mere name match as not that caller.
+    if agent in (None, config.AGENT_OPENCODE) and os.environ.get(config.ENV_COPILOT_SESSION):
         agent = config.AGENT_COPILOT
 
     # an explicit override wins: useful when the bridge runs behind a wrapper process

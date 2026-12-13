@@ -9675,6 +9675,96 @@ def test_opencode_metadata_names_the_calling_session() -> None:
         check('and the Copilot caller binding refuses it', True)
 
 
+def test_a_name_under_the_opencode_editor_is_not_the_opencode_caller() -> None:
+    from cross_agent_mcp import caller
+    """`opencode` matches any process the OpenCode editor sits above - a shell in its
+    terminal, and any client that shell starts - so the name alone is not the OpenCode
+    caller: a real MCP call carries ai.opencode/sessionID, and the host-owned Copilot
+    variable of a generically named client underneath names it better. The review built
+    the chain node -> zsh -> opencode-pty -> opencode and watched an unrelated OpenCode
+    session in the launch directory become such a client's reply address."""
+    # the chain of the review's case, ending under the OpenCode editor
+    fake = iter([{'pid': next_pid, 'ppid': next_pid + 1} for next_pid in range(11, 15)])
+    real_read, real_ppid = caller._read_process, os.getppid
+
+    def read_chain(pid):
+        entry = next(fake, None)
+        if entry is None:
+            return None
+        name = {11: 'node', 12: 'zsh', 13: 'opencode-pty', 14: 'opencode'}[entry['pid']]
+        return {**entry, 'name': name}
+
+    def chain_root():
+        return 11
+
+    saved_copilot = os.environ.get(config.ENV_COPILOT_SESSION)
+    try:
+        caller._read_process, os.getppid = read_chain, chain_root
+
+        os.environ.pop(config.ENV_COPILOT_SESSION, None)
+        detected = caller.detect_caller()
+        check('a generic client under the OpenCode editor is named for the editor',
+              detected['agent'] == config.AGENT_OPENCODE, str(detected))
+
+        os.environ[config.ENV_COPILOT_SESSION] = 'sdk-uuid-1234'
+        detected = caller.detect_caller()
+        check('while the inherited Copilot variable outranks an opencode ancestor',
+              detected['agent'] == config.AGENT_COPILOT, str(detected))
+
+        # a codex ancestor still outranks the variable: that is a name held by a process
+        # the agent runs in its own right, not by whoever the editor sits above
+        fake = iter([{'pid': next_pid, 'ppid': next_pid + 1} for next_pid in range(21, 25)])
+        def codex_chain(pid):
+            entry = next(fake, None)
+            if entry is None:
+                return None
+            name = {21: 'node', 22: 'zsh', 23: 'codex', 24: 'codex'}[entry['pid']]
+            return {**entry, 'name': name}
+        caller._read_process = codex_chain
+        detected = caller.detect_caller()
+        check('a codex ancestor retains precedence over both',
+              detected['agent'] == config.AGENT_CODEX, str(detected))
+    finally:
+        caller._read_process, os.getppid = real_read, real_ppid
+        if saved_copilot is None:
+            os.environ.pop(config.ENV_COPILOT_SESSION, None)
+        else:
+            os.environ[config.ENV_COPILOT_SESSION] = saved_copilot
+
+    # without metadata or a declared session, an OpenCode caller is nobody: the most
+    # recently active OpenCode session in the directory is not that caller's address
+    real_find = discovery.find_active_session
+    sentinel = {'session_id': 'ses_SomebodyElse', 'cwd': os.getcwd(), 'source': 'discovery'}
+    discovery.find_active_session = lambda *a, **kw: sentinel
+    saved_self = os.environ.get(config.ENV_SELF_SESSION)
+    os.environ.pop(config.ENV_SELF_SESSION, None)
+    try:
+        check('an OpenCode caller without metadata has no address guessed for it',
+              bridge._own_session_id(config.AGENT_OPENCODE) is None)
+        check('while a name-matched Claude caller still resolves the active session',
+              bridge._own_session_id(config.AGENT_CLAUDE) == 'ses_SomebodyElse')
+    finally:
+        discovery.find_active_session = real_find
+        if saved_self is not None:
+            os.environ[config.ENV_SELF_SESSION] = saved_self
+
+    # the wrong-shaped id keeps its hint for the older agents, and gains OpenCode's
+    try:
+        bridge._requested_session_id(config.AGENT_CLAUDE, 'ses_abc', '/w')
+        check('claude keeps the uuid hint for a ses_-shaped id', False)
+    except bridge.BridgeError as e:
+        check('claude keeps the uuid hint for a ses_-shaped id',
+              'not a session id either: an id is a uuid' in str(e), str(e)[:200])
+    try:
+        bridge._requested_session_id(config.AGENT_OPENCODE,
+                                     '0f8fad5b-d9cb-469f-a165-70867728950e', '/w')
+        check('and OpenCode says what its own ids look like for a uuid-shaped one', False)
+    except bridge.BridgeError as e:
+        check('and OpenCode says what its own ids look like for a uuid-shaped one',
+              'not a session id either: an OpenCode id starts with `ses_`' in str(e),
+              str(e)[:200])
+
+
 def test_a_notice_to_an_opencode_sender_is_admitted_without_running_a_turn() -> None:
     """A queued prompt to the service runs a model turn by default, which is what a reply
     wants. A notice - DELIVERY FAILED, or the progress note of a long turn - is nobody's
@@ -9960,6 +10050,7 @@ def run_all() -> None:
     test_a_message_larger_than_the_pipe_buffer_reaches_the_peer_whole()
     test_opencode_metadata_names_the_calling_session()
     test_a_notice_to_an_opencode_sender_is_admitted_without_running_a_turn()
+    test_a_name_under_the_opencode_editor_is_not_the_opencode_caller()
 
 if __name__ == '__main__':
     # The delivery directory used to be redirected here on its own, because finished jobs left
