@@ -288,6 +288,14 @@ def read_status(shim: Dict[str, Any]) -> Dict[str, Any]:
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, {'op': 'status'}, CONNECT_TIMEOUT_SECONDS)
+        if shim.get('transport') == 'opencode-api':
+            from . import opencode
+            info = opencode.service_info(probe_unknown=False)
+            if info is None:
+                return {'ok': False, 'is_unreachable': True,
+                        'error': 'the OpenCode background service could not be reached'}
+            return {'ok': True, 'agent': config.AGENT_OPENCODE, 'pid': info.get('pid'),
+                    'version': info.get('version')}
         return _request(shim['socket'], {'op': 'status'}, CONNECT_TIMEOUT_SECONDS)
     except Exception as e:
         return {'ok': False, 'is_unreachable': True, 'error': f'{type(e).__name__}: {e}'}
@@ -354,11 +362,14 @@ def read_presence(shim: Dict[str, Any], session_id: str) -> Dict[str, Any]:
 
 def is_return_available(shim: Dict[str, Any], session_id: str) -> bool:
     """A catalog entry alone is insufficient; an exact SDK caller can receive its own reply."""
-    if shim.get('transport') != 'copilot-ahp':
-        return True
-    presence = read_presence(shim, session_id)
-    return bool(presence.get('ok') and (
-        presence.get('is_open_in_panel') or presence.get('is_caller_runtime_available')))
+    if shim.get('transport') == 'copilot-ahp':
+        presence = read_presence(shim, session_id)
+        return bool(presence.get('ok') and (
+            presence.get('is_open_in_panel') or presence.get('is_caller_runtime_available')))
+    # an opencode-api route needs no re-availability check here: it is built in the
+    # bridge's _return_shim, which has asked the service gate and the session already and
+    # returns before this can be reached for one
+    return True
 
 
 def find_live_sessions(agent: str) -> List[Dict[str, Any]]:
@@ -510,7 +521,8 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
          cwd: Optional[str] = None, title: Optional[str] = None,
          accept_timeout: Optional[int] = None,
          create_new: bool = False,
-         requires_interactive_client: bool = False) -> Dict[str, Any]:
+         requires_interactive_client: bool = False,
+         prompt_id: Optional[str] = None) -> Dict[str, Any]:
     """Hand a message to the panel.
 
     With `accept_timeout` the shim answers as soon as the peer has taken the message, with
@@ -540,6 +552,23 @@ def send(text: str, shim: Dict[str, Any], session_id: Optional[str], timeout: in
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
+        if shim.get('transport') == 'opencode-api':
+            from . import opencode
+            if not session_id:
+                return {'ok': False, 'accepted': False,
+                        'error': 'an OpenCode delivery needs its session id'}
+            # an admission call, not a turn: the short cap is the whole point, since a stuck
+            # CLI here holds the worker, the busy lock, and - worst case - a service startup
+            # the route was resolved when the job was built, and this attempt may be
+            # minutes later - a reply that waited on the busy lock while the service was
+            # stopped would otherwise be posted into a service the post itself starts
+            if opencode.service_status() is False:
+                return {'ok': False, 'accepted': False,
+                        'error': 'the OpenCode background service has stopped since the '
+                                 'route was resolved; nothing was sent'}
+            return opencode.send_prompt(
+                session_id, text, opencode.API_TIMEOUT_SECONDS,
+                resume=shim.get('resume', True), prompt_id=prompt_id)
         return _request_through_repair(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
     except PanelUnreachable as e:
         logger.error(f'send [unreachable]: {e}')
@@ -563,6 +592,10 @@ def await_turn(shim: Dict[str, Any], injection_id: str, timeout: int) -> Dict[st
         if shim.get('transport') == 'copilot-ahp':
             from . import copilot_transport
             return copilot_transport.request(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
+        if shim.get('transport') == 'opencode-api':
+            # a prompt to the service is admitted, not awaited: the queue behind a running
+            # turn is OpenCode's own, and nobody polls it from here
+            return {'ok': True, 'pending': False}
         return _request_through_repair(shim, payload, timeout + CONNECT_TIMEOUT_SECONDS)
     except Exception as e:
         logger.error(f'await_turn [exception]: {injection_id} {e}')

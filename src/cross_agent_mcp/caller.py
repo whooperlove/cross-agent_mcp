@@ -1,8 +1,8 @@
 """Detect which agent launched this MCP server.
 
 A stdio MCP server is spawned as a child process of its client, so walking the parent
-chain tells us whether we are running under Claude Code, Codex or Grok Build. That is what
-lets the bridge refuse a self-directed send (`send_to_claude` called from Claude).
+chain tells us whether we are running under Claude Code, Codex, Grok Build or OpenCode. That
+is what lets the bridge refuse a self-directed send (`send_to_claude` called from Claude).
 """
 
 import logging
@@ -58,6 +58,10 @@ def classify_process_name(name: str) -> Optional[str]:
         return config.AGENT_GROK
     if 'copilot' in base:
         return config.AGENT_COPILOT
+    # 'opencode' matches both the TUI and the opencode-pty helper; it contains none of the
+    # names above, and none of them contains it
+    if 'opencode' in base:
+        return config.AGENT_OPENCODE
     return None
 
 
@@ -86,8 +90,13 @@ def detect_caller() -> Dict[str, Any]:
         pid = info['ppid']
 
     # The SDK can be embedded in a generically named host. Another identified agent
-    # takes precedence over an inherited Copilot variable (e.g. Codex started by Copilot).
-    if agent is None and os.environ.get(config.ENV_COPILOT_SESSION):
+    # takes precedence over an inherited Copilot variable (e.g. Codex started by Copilot) -
+    # except OpenCode, whose *name* is what any process started under the OpenCode editor
+    # carries in its ancestry (a shell in OpenCode's terminal, a child of that shell), while
+    # the variable is a host-owned identity. A genuine OpenCode MCP client need not be told
+    # apart here: bridge.py takes its reply address from the metadata the call carries, and
+    # treats a mere name match as not that caller.
+    if agent in (None, config.AGENT_OPENCODE) and os.environ.get(config.ENV_COPILOT_SESSION):
         agent = config.AGENT_COPILOT
 
     # an explicit override wins: useful when the bridge runs behind a wrapper process

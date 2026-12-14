@@ -26,7 +26,7 @@ import time
 import uuid
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from . import caller, config, discovery, outbox, registry, uihook
+from . import caller, config, discovery, opencode, outbox, registry, uihook
 
 
 logger = logging.getLogger('cross_agent_mcp.bridge')
@@ -80,11 +80,24 @@ AGENT_LABEL: Dict[str, str] = {
     config.AGENT_CODEX: 'Codex',
     config.AGENT_GROK: 'Grok',
     config.AGENT_COPILOT: 'Copilot',
+    config.AGENT_OPENCODE: 'OpenCode',
 }
 
 # Agents that can start a session under an id the bridge picks, so the receipt can name the
 # session before the peer has answered. Codex issues its own ids.
-PREASSIGNS_SESSION_ID = (config.AGENT_CLAUDE, config.AGENT_GROK)
+PREASSIGNS_SESSION_ID = (config.AGENT_CLAUDE, config.AGENT_GROK, config.AGENT_OPENCODE)
+
+
+def _new_cli_session_id(agent: str) -> str:
+    """A session id for a conversation the bridge is about to start.
+
+    A uuid for the agents whose stores are keyed by one; OpenCode only requires the `ses_`
+    prefix and generates its own ids from the same alphabet, so the bridge's lookalike is
+    indistinguishable from a native id.
+    """
+    if agent == config.AGENT_OPENCODE:
+        return 'ses_' + uuid.uuid4().hex
+    return str(uuid.uuid4())
 
 # Agents whose editor panel holds exactly one conversation, so a panel can host a new one only
 # while it is idle. Codex's panel can open a thread whenever it is asked to.
@@ -569,14 +582,22 @@ def _announce_stopped_delivery(job: outbox.Job) -> None:
     if not job.sender_session_id or not uihook.is_enabled():
         return
     panel = _panel_session(job.sender_agent, job.sender_session_id, [])
-    if not panel or not panel.get('ui_shim'):
+    shim = (panel or {}).get('ui_shim')
+    if shim is None and job.sender_agent == config.AGENT_OPENCODE:
+        # the service route would run a model turn on a queued prompt by default; a notice
+        # nobody is waiting for is admitted to the inbox only - waking the sender with a
+        # turn is the thing this function has always refused to do
+        shim = opencode.return_route(job.sender_session_id)
+        if isinstance(shim, dict):
+            shim['resume'] = False
+    if shim is None:
         logger.info(f'_announce_stopped_delivery [skipped]: {job.delivery_id} its sender has no '
                     'live panel to tell')
         return
     hop = int(registry.get_conversation(job.conversation_id).get('hops', job.hop))
     text = _build_notice_envelope(job, max(config.MAX_HOPS - hop, 0))
     # short waits: this runs while the server is exiting
-    uihook.send(text, panel['ui_shim'], job.sender_session_id, timeout=4, accept_timeout=3)
+    uihook.send(text, shim, job.sender_session_id, timeout=4, accept_timeout=3)
 
 
 # set once this process has started to exit, by a stop signal or by `exit_process`
@@ -662,7 +683,37 @@ def exit_process(code: int) -> None:
         os._exit(code)
 
 
-def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) -> subprocess.CompletedProcess:
+def _write_stdin(pipe: Any, text: str) -> None:
+    """Hand a message to a child's stdin pipe and close it, from a thread of our own.
+
+    The pipe is deliberately not the Popen's `stdin` by the time it gets here:
+    `communicate()` flushes and closes `process.stdin` before its first select, racing this
+    thread - a writer that had already finished made communicate flush a closed file
+    (`ValueError`, five failing sends out of five in review), one blocked on a full pipe
+    could not be killed because communicate held the buffer lock past every deadline, and
+    one scheduled late had its message closed out from under it. Off the Popen, the
+    thread is the only writer: it blocks until the child reads, which is the correct
+    amount of waiting, and a child that exits first takes the broken pipe quietly - its
+    message was refused, not lost in flight.
+    """
+    try:
+        pipe.write(text)
+        pipe.flush()
+    except (BrokenPipeError, ValueError, OSError):
+        pass
+    finally:
+        with contextlib.suppress(Exception):
+            pipe.close()
+
+
+def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int,
+             stdin_text: Optional[str] = None) -> subprocess.CompletedProcess:
+    """Run a peer CLI to completion. `stdin_text` hands it the message instead of an argument.
+
+    An argument that begins with a dash is read as a flag by every one of these CLIs, and a
+    message is arbitrary text; a pipe is not. OpenCode's `run` reads a piped stdin without a
+    message argument as the message itself.
+    """
     # Every peer CLI the bridge starts is started here, so this is where the setting holds
     # whatever route led to it. `send_message` refuses earlier with a better message; this
     # is the line nothing can step around.
@@ -680,24 +731,46 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) ->
     if job is not None:
         agent = job.target_agent
         session_id = job.resolved_session_id or job.target_session_id or session_id
-    transcript_path = None
+    # What an idle watch compares against, resolved once per delivery. The transcript-file
+    # agents keep the found session's path for the whole run and stat it on each round -
+    # on a real store a find is a glob over thousands of files against microseconds for the
+    # stat - while OpenCode has no file to keep: its signature is one read of the session's
+    # own row in the database, precise where a shared write-ahead log would answer for
+    # every session at once.
     transcript_activity = None
+    watched_session = None
+    agent_is_opencode = agent == config.AGENT_OPENCODE
     if agent in config.AGENTS and session_id:
-        known = discovery.find_session(agent, session_id)
-        transcript_path = (known or {}).get('path')
-        if transcript_path:
-            with contextlib.suppress(OSError):
-                stat = os.stat(transcript_path)
-                transcript_activity = (stat.st_size, stat.st_mtime_ns)
+        if agent_is_opencode:
+            with contextlib.suppress(Exception):
+                transcript_activity = discovery.session_activity(agent, session_id)
+        else:
+            watched_session = discovery.find_session(agent, session_id)
+            if watched_session is not None and watched_session.get('path'):
+                with contextlib.suppress(OSError):
+                    stat = os.stat(watched_session['path'])
+                    transcript_activity = (stat.st_size, stat.st_mtime_ns)
     try:
         # start_new_session puts the CLI in its own process group so the whole tree is killable
         process = subprocess.Popen(
-            command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+            command, cwd=cwd, env=env,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             start_new_session=True,
         )
     except FileNotFoundError:
         raise outbox.NotDeliveredError(f'CLI not found: {command[0]}')
+
+    if stdin_text is not None:
+        # Written from a thread of our own, and the pipe leaves the Popen before it does:
+        # communicate(input=) only registers stdin for writing while there is input left, so
+        # a retry after a timeout never finished writing a message larger than the pipe
+        # buffer - and communicate() itself would close process.stdin under the thread's
+        # feet (see _write_stdin for the three ways that race loses).
+        stdin_pipe = process.stdin
+        process.stdin = None
+        threading.Thread(target=_write_stdin, args=(stdin_pipe, stdin_text),
+                         daemon=True).start()
 
     if not _track_child(process):
         # the server began to exit while this one was starting, after it stopped the others
@@ -749,15 +822,25 @@ def _run_cli(command: List[str], cwd: str, env: Dict[str, str], timeout: int) ->
                                     outbox.persist(job)
                                 break
 
-                if not transcript_path and agent in config.AGENTS and session_id:
-                    known = discovery.find_session(agent, session_id)
-                    transcript_path = (known or {}).get('path')
-                if transcript_path:
-                    with contextlib.suppress(OSError):
-                        stat = os.stat(transcript_path)
-                        activity = (stat.st_size, stat.st_mtime_ns)
-                        is_active = is_active or activity != transcript_activity
-                        transcript_activity = activity
+                if agent_is_opencode and session_id:
+                    with contextlib.suppress(Exception):
+                        activity = discovery.session_activity(agent, session_id)
+                        if activity is not None and activity != transcript_activity:
+                            transcript_activity = activity
+                            is_active = True
+                elif agent in config.AGENTS and session_id:
+                    # the path is found once and re-found only while unknown - a fresh
+                    # Codex thread announces its id on stdout only once it starts
+                    if watched_session is None:
+                        watched_session = discovery.find_session(agent, session_id)
+                    watched_path = (watched_session or {}).get('path')
+                    if watched_path:
+                        with contextlib.suppress(OSError):
+                            stat = os.stat(watched_path)
+                            activity = (stat.st_size, stat.st_mtime_ns)
+                            if activity != transcript_activity:
+                                transcript_activity = activity
+                                is_active = True
                 if is_active:
                     last_activity = time.monotonic()
                 if time.monotonic() - last_activity < timeout:
@@ -1202,6 +1285,115 @@ def _call_grok(message: str, session_id: Optional[str], cwd: str, env: Dict[str,
     }
 
 
+def _call_opencode(message: str, session_id: Optional[str], cwd: str, env: Dict[str, str],
+                   timeout: int, ui_shim: Optional[Dict[str, Any]] = None,
+                   title: Optional[str] = None, **panel: Any) -> Dict[str, Any]:
+    """Resume (or create) an OpenCode session and return its final message.
+
+    Every OpenCode session lives in the one background service, and `opencode run` is a client
+    of that service - like a TUI, not a second writer. So the CLI path and the "panel" are the
+    same thing: a turn started here shows up in an open TUI on its own, and no shim exists to
+    install.
+
+    The message goes in over stdin rather than as an argument: an argument beginning with a
+    dash would be read as a flag, and `run` treats a piped stdin with no argument as the
+    message. `--format json` streams an event per line, each carrying the session id; the
+    answer is the text of the last assistant message.
+
+    A session that is mid-turn - in front of a human, in a TUI - is waited for rather than
+    steered: `run` delivers with `steer`, which would cut into the running turn, so the busy
+    check refuses first and the outbox retries until the turn ends.
+    """
+    if ui_shim:
+        # return traffic: the reply is handed to the service, queued behind any running turn,
+        # and nobody reads what the sender says next. The delivery's own id goes along as the
+        # endpoint's idempotency id, so a retry after a timeout or an unclear answer admits
+        # the message once rather than running the turn twice.
+        prompt_id = None
+        job = outbox.current_job()
+        if job is not None:
+            prompt_id = f'msg_{job.delivery_id}_{job.kind}'
+        response = uihook.send(message, ui_shim, session_id, timeout, prompt_id=prompt_id)
+        _raise_for_panel_failure(response)
+        return {'session_id': session_id or '', 'reply': '', 'is_new_session': False,
+                'usage': None, 'cost_usd': None}
+
+    if session_id and not config.DISABLE_HEADLESS:
+        # skipped under the setting on purpose: the probe goes through `opencode api`,
+        # which starts a stopped service, and this delivery is about to be refused by
+        # `_run_cli` for starting anything at all - probing first would make the refusal
+        # a side effect that started something
+        active = opencode.active_session_ids()
+        if active is not None and session_id in active:
+            # retried by the outbox with backoff, for as long as the delivery's patience holds
+            raise outbox.PeerBusyError(
+                f'OpenCode session {session_id} is in the middle of a turn; the message waits '
+                'for it to finish rather than steering into it')
+
+    is_new = bool(panel.get('is_new_session')) or session_id is None
+    target_id = session_id or _new_cli_session_id(config.AGENT_OPENCODE)
+
+    command = [config.OPENCODE_BIN, 'run', '--format', 'json', '--session', target_id]
+    if is_new and title:
+        # only applied by `run` when it creates the session - a resume keeps its own name
+        command += ['--title', title]
+    if config.OPENCODE_AUTO:
+        command += ['--auto']
+    if config.OPENCODE_MODEL:
+        command += ['--model', config.OPENCODE_MODEL]
+
+    completed = _run_cli(command, cwd, _running_as(env, config.AGENT_OPENCODE, target_id),
+                         timeout, stdin_text=message)
+
+    # the events are one JSON object per line. A `text` event carries one part's text -
+    # the new slice of it (2.4) or the part whole (2.5) - so the pieces are grouped by
+    # assistant message either way, and the last message that said anything is the
+    # answer; narration between tool calls belongs to earlier messages
+    texts: Dict[str, str] = {}
+    order: List[str] = []
+    seen_session: Optional[str] = None
+    errors: List[str] = []
+    for line in completed.stdout.splitlines():
+        line = line.strip()
+        if not line.startswith('{'):
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        seen_session = event.get('sessionID') or seen_session
+        if event.get('type') == 'error':
+            errors.append(json.dumps(event.get('error') or event, ensure_ascii=False)[:400])
+        elif event.get('type') == 'text':
+            part = event.get('part') if isinstance(event.get('part'), dict) else {}
+            message_id = str(part.get('messageID') or '')
+            if message_id:
+                if message_id not in texts:
+                    order.append(message_id)
+                texts[message_id] = texts.get(message_id, '') + str(part.get('text') or '')
+
+    reply = ''
+    for message_id in reversed(order):
+        if texts.get(message_id, '').strip():
+            reply = texts[message_id].strip()
+            break
+
+    if not reply:
+        detail = '; '.join(errors) or (completed.stderr or completed.stdout or '').strip()[-800:]
+        raise BridgeError(f'opencode run returned no answer (exit={completed.returncode}): '
+                          f'{detail}{_auth_hint(env)}')
+
+    return {
+        'session_id': str(seen_session or target_id),
+        'reply': reply,
+        'is_new_session': is_new,
+        'usage': None,
+        'cost_usd': None,
+    }
+
+
 def _call_copilot(message: str, session_id: Optional[str], cwd: str,
                   env: Dict[str, str], timeout: int,
                   ui_shim: Optional[Dict[str, Any]] = None,
@@ -1214,7 +1406,8 @@ def _call_copilot(message: str, session_id: Optional[str], cwd: str,
 
 
 CALLERS = {config.AGENT_CLAUDE: _call_claude, config.AGENT_CODEX: _call_codex,
-           config.AGENT_GROK: _call_grok, config.AGENT_COPILOT: _call_copilot}
+           config.AGENT_GROK: _call_grok, config.AGENT_COPILOT: _call_copilot,
+           config.AGENT_OPENCODE: _call_opencode}
 
 
 # ------------------------------------------------------------------ dispatch
@@ -1224,6 +1417,7 @@ PANEL_SETTING = {
     config.AGENT_CLAUDE: 'claudeCode.claudeProcessWrapper -> claude-shim.sh',
     config.AGENT_GROK: 'grok.cliPath -> grok-shim.sh',
     config.AGENT_COPILOT: 'VS Code Agent Host local endpoint (no shim installation required)',
+    config.AGENT_OPENCODE: 'the OpenCode background service (no shim installation required)',
 }
 
 
@@ -1334,6 +1528,28 @@ def _return_shim(agent: str, session_id: str, delivery_id: str,
     So return traffic goes into a panel or it does not go. `_announce_stopped_delivery` has
     always held this rule for the notice it sends; it belongs to every route back.
     """
+    if agent == config.AGENT_OPENCODE:
+        # OpenCode's "panel" is its background service: a session it holds is reachable, open
+        # in a TUI or not, and the reply is queued into it without resuming anything. It
+        # honours CROSS_AGENT_UI_HOOK like any live transport does.
+        if not uihook.is_enabled():
+            return None
+        route = opencode.return_route(session_id)
+        if route is None:
+            logger.info(f'_return_shim [no service]: {delivery_id} {what} for opencode session '
+                        f'{session_id} has no reachable OpenCode service holding it; not '
+                        'resuming it')
+            return route
+        # a notice never runs a turn, whichever route the job took to get here: the build
+        # that made it, a re-resolve before a retry, or this path itself all land in this
+        # branch, because the kind travels with the call. The setting refuses *running*
+        # anything, so what it admits says what it has to and no more.
+        if config.DISABLE_HEADLESS or (isinstance(what, str) and what.endswith('notice')):
+            # 'the notice' from the builders, 'failure-notice'/'progress-notice' as the
+            # kind a re-resolve passes - one suffix covers every way in
+            route['resume'] = False
+        return route
+
     panel: Optional[Dict[str, Any]] = None
     # resolved fresh: the sender's panel may have opened, closed or moved during the turn
     with contextlib.suppress(Exception):
@@ -1386,7 +1602,10 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
             # registry compares ids as plain strings: a session named in capitals resolved
             # perfectly well, missed its own open panel, and was delivered by starting a
             # second process for it - with the conversation sitting right there in the editor.
-            return str(found.get('session_id') or session_id).lower(), session_id
+            # An OpenCode id is case-sensitive and is kept exactly as the store recorded it.
+            resolved = str(found.get('session_id') or session_id)
+            return (resolved if target_agent == config.AGENT_OPENCODE else resolved.lower(),
+                    session_id)
         try:
             named = discovery.find_session_by_name(target_agent, session_id)
         except (discovery.AmbiguousSessionName, discovery.UnprovenSessionName) as e:
@@ -1395,7 +1614,12 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
             logger.info(f'_requested_session_id [resolved by name]: '
                         f'{session_id!r} -> {named["session_id"]}')
             return named['session_id'], session_id
-        if discovery.is_session_id(session_id):
+        # the target's own shape decides which branch this is: a widened check here sent
+        # claude with a `ses_...` id down the id branch and lost the uuid hint `main` gave
+        id_check = (discovery.is_opencode_session_id
+                    if target_agent == config.AGENT_OPENCODE else
+                    discovery.is_uuid_session_id)
+        if id_check(session_id):
             raise BridgeError(
                 f'no {target_agent} session has the id {session_id!r}. Nothing was sent and no '
                 'session was created. Use list_agent_sessions to see what exists.')
@@ -1403,9 +1627,12 @@ def _requested_session_id(target_agent: str, session_id: Optional[str],
         hint = (f'Titles containing it: {", ".join(repr(t) for t in near)}. Names match '
                 'exactly, so pass one of these in full or use the session id.'
                 if near else 'Names match exactly, so part of a title finds nothing.')
+        shape = ('an OpenCode id starts with `ses_`'
+                 if target_agent == config.AGENT_OPENCODE else
+                 f'an id is a uuid, like {EXAMPLE_SESSION_ID}')
         raise BridgeError(
             f'no {target_agent} session is named {session_id!r}, and it is not a session id '
-            f'either: an id is a uuid, like {EXAMPLE_SESSION_ID}. Nothing was sent and no '
+            f'either: {shape}. Nothing was sent and no '
             f'session was created. {hint} Use list_agent_sessions to see what exists.')
 
     pin = registry.get_pin(target_agent, cwd)
@@ -1951,9 +2178,14 @@ def _declared_session(sender_agent: str) -> Optional[str]:
     variable and is not that session.
     """
     agent, _, session_id = (os.environ.get(config.ENV_SELF_SESSION) or '').partition(':')
-    if agent == sender_agent and discovery.is_session_id(session_id):
-        return session_id.lower()
-    return None
+    if agent != sender_agent or not session_id:
+        return None
+    # a `ses_...` id is case-sensitive where a uuid is not, so the shape decides both the
+    # check and the casing; a codex started from inside a Claude turn inherits the variable
+    # without being that session, which the agent match above already rules out
+    if agent == config.AGENT_OPENCODE:
+        return session_id if discovery.is_opencode_session_id(session_id) else None
+    return session_id.lower() if discovery.is_uuid_session_id(session_id) else None
 
 
 def _host_declared_session(sender_agent: str) -> Optional[str]:
@@ -1969,7 +2201,7 @@ def _host_declared_session(sender_agent: str) -> Optional[str]:
         value = os.environ.get(config.ENV_COPILOT_SESSION)
         if not value:
             return None
-        if not discovery.is_session_id(value):
+        if not discovery.is_uuid_session_id(value):
             raise BridgeError('Copilot supplied an invalid SDK session UUID. Nothing was sent.')
         from . import copilot
         try:
@@ -1983,7 +2215,7 @@ def _host_declared_session(sender_agent: str) -> Optional[str]:
     if sender_agent != config.AGENT_GROK:
         return None
     value = os.environ.get(config.ENV_GROK_SESSION) or ''
-    return value.lower() if discovery.is_session_id(value) else None
+    return value.lower() if discovery.is_uuid_session_id(value) else None
 
 
 def _own_session_id(sender_agent: str) -> Optional[str]:
@@ -2004,6 +2236,14 @@ def _own_session_id(sender_agent: str) -> Optional[str]:
     if declared:
         return declared
 
+    if sender_agent == config.AGENT_OPENCODE:
+        # no metadata and no declared session: whatever the process tree said, this is not
+        # an OpenCode call - a real one always carries ai.opencode/sessionID, and a run the
+        # bridge started carries ENV_SELF_SESSION. Guessing the most recently active
+        # OpenCode session in the directory would make some unrelated session the reply
+        # address, so the answer stays readable through bridge_status instead.
+        return None
+
     if uihook.is_enabled():
         own = uihook.find_own_session(sender_agent)
         if own:
@@ -2020,7 +2260,7 @@ def _resolve_copilot_caller_session(caller_session_id: Optional[str] = None) -> 
     """Host metadata and the SDK's own process binding must not name different chats."""
     declared = _host_declared_session(config.AGENT_COPILOT)
     if caller_session_id:
-        if not discovery.is_session_id(caller_session_id):
+        if not discovery.is_uuid_session_id(caller_session_id):
             raise BridgeError('Copilot caller metadata has an invalid session UUID. Nothing was sent.')
         caller_session_id = caller_session_id.lower()
         if declared and declared != caller_session_id:
@@ -2105,10 +2345,19 @@ def _headless_refusal(target_agent: str, target_id: Optional[str], is_new_sessio
     if not uihook.is_enabled():
         hook = (' CROSS_AGENT_UI_HOOK=off also keeps every panel out of reach, so with both set '
                 'every send is refused.')
+    if target_agent == config.AGENT_OPENCODE:
+        # nothing in the bridge looks at TUIs for an OpenCode target, and it never gets
+        # a panel route: under the setting every send_to_opencode is refused whatever
+        # the service or a TUI is doing, so only the last part is advice
+        remedy = ('A send to OpenCode always starts an `opencode run`, so this setting '
+                  'refuses it whatever the state of the service or a TUI; send without '
+                  'the setting to deliver this message.')
+    else:
+        remedy = ('Open that conversation in its panel (list_agent_sessions shows which '
+                  'sessions are open) and send again.')
     return (f'{config.ENV_DISABLE_HEADLESS} is set, so the bridge never starts a headless '
-            f'{target_agent} CLI, and {what}. Nothing was sent and no hop was spent. Open that '
-            f'conversation in its panel (list_agent_sessions shows which sessions are open) '
-            f'and send again.{hook}')
+            f'{target_agent} CLI, and {what}. Nothing was sent and no hop was spent. '
+            f'{remedy}{hook}')
 
 
 def send_message(target_agent: str, message: str, session_id: Optional[str] = None,
@@ -2150,8 +2399,17 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
 
     identity = caller.detect_caller()
     sender_agent = identity['agent']
-    if caller_agent == config.AGENT_COPILOT and discovery.is_session_id(caller_session_id):
+    if caller_agent == config.AGENT_COPILOT and discovery.is_uuid_session_id(caller_session_id):
         sender_agent = caller_agent
+    if caller_agent == config.AGENT_OPENCODE and discovery.is_opencode_session_id(caller_session_id):
+        sender_agent = caller_agent
+
+    if (sender_agent == config.AGENT_OPENCODE and caller_session_id
+            and not discovery.is_opencode_session_id(caller_session_id)):
+        # the same strictness as Copilot's invalid SDK UUID: a malformed address is refused
+        # rather than answered with a guess
+        raise BridgeError('OpenCode caller metadata has an invalid session id '
+                          f'({caller_session_id!r}). Nothing was sent.')
 
     self_session_id = (_resolve_copilot_caller_session(caller_session_id)
                        if sender_agent == config.AGENT_COPILOT else
@@ -2206,7 +2464,7 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     # from the next message on, instead of waiting to see what appears.
     is_new_over_cli = is_new_session and not (target or {}).get('ui_shim')
     if is_new_over_cli and target_agent in PREASSIGNS_SESSION_ID:
-        target_id = str(uuid.uuid4())
+        target_id = _new_cli_session_id(target_agent)
         logger.info(f'send_message [new cli session]: {target_agent} {target_id}')
 
     record = registry.bump_conversation(conversation_id, sender_agent, target_agent)
@@ -2286,12 +2544,21 @@ def send_message(target_agent: str, message: str, session_id: Optional[str] = No
     resolved_session_id = job.resolved_session_id or target_id
     warnings: List[str] = []
     if is_new_over_cli:
-        warnings.append(
-            'A NEW conversation was requested and no panel in this window could open one, so '
-            f'it is being started through the headless {target_agent} CLI. It is genuinely '
-            'fresh - no existing session was reused - but the editor panel will not show it '
-            'while it runs; it appears in the conversation list afterwards. Set '
-            'CROSS_AGENT_UI_HOOK=require to have this refused instead.')
+        if target_agent == config.AGENT_OPENCODE:
+            # `opencode run` is a client of the same service a TUI watches, so the turn is
+            # rendered live - there is no panel for it to miss
+            warnings.append(
+                'A NEW conversation was requested, so it is being started as a fresh OpenCode '
+                'session through `opencode run`. It is genuinely fresh - no existing session '
+                'was reused. An open TUI renders the exchange live; the session also appears '
+                'in the conversation list afterwards.')
+        else:
+            warnings.append(
+                'A NEW conversation was requested and no panel in this window could open one, so '
+                f'it is being started through the headless {target_agent} CLI. It is genuinely '
+                'fresh - no existing session was reused - but the editor panel will not show it '
+                'while it runs; it appears in the conversation list afterwards. Set '
+                'CROSS_AGENT_UI_HOOK=require to have this refused instead.')
     elif is_new_target:
         warnings.append(
             f'No existing {target_agent} session was reachable for {run_cwd}, so a NEW '
