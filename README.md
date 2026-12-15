@@ -785,6 +785,38 @@ Without this distinction, a session in another window would fall back to a headl
 
 `CROSS_AGENT_UI_HOOK` selects the behavior — `auto` (default: use it if present, fall back to CLI otherwise), `off` (always CLI), `require` (fail instead of silently falling back if the panel can't be found).
 
+#### A thread a terminal TUI holds
+
+The same conflict arises without any editor window: a Codex **TUI in a terminal** holds its
+thread as the single writer, a terminal has no panel to install a shim in, and the headless
+resume is refused with exactly that `thread-store conflict`. The way in is the daemon's
+queue: when a resume is refused because the thread already has a writer, the bridge hands
+the message to `codex queue` instead — and the **daemon runs the turn**: an attached TUI
+renders the exchange live, and with no TUI attached the turn runs on the daemon unseen
+(the bridge starts nothing, but the turn is headless all the same when nobody is
+watching). The answer is read from the rollout when the turn ends, the same way a panel
+turn's is, and the receipt reports the delivery as accepted once the queue has it.
+
+The holder is not always the daemon. A `codex exec` the bridge did not start, or an editor
+it has no shim for, refuses the resume the same way and never takes a queued message: the
+text is recorded into the thread's history inside a turn that aborts without answering it.
+The watch reads the turn — not just the newest record — and ends as soon as that state has
+stood for a minute from the abort: the message sits in the history unanswered, and the
+delivery fails saying exactly that, rather than holding the thread's busy lock for the
+whole budget. Nothing else settles it: answer content after the message (a completion, a
+spoken agent message, any assistant output) keeps the watch going, and so does a turn
+still open over the message — an open turn looks the same until its first output is
+written, and a slow model can take past the grace to write it, so only the abort ends the
+watch early. A turn a human interrupts is the same state and ends the watch the same way:
+an interrupted turn will not answer the message either.
+Past the patience budget a still-running turn gets a progress notice, and past two the
+delivery fails with where the answer will be readable instead.
+
+Under `CROSS_AGENT_DISABLE_HEADLESS` this path is unreachable: the setting refuses a send
+to any target no panel holds before a resume is ever tried, so a TUI-held thread is never
+reached at all — and since the daemon runs the queued turn headlessly when no TUI is
+attached, that is consistent with the setting's promise rather than an exception to it.
+
 For Copilot, `auto` and `require` use its existing Agent Host endpoint; `off` refuses delivery
 because there is no CLI fallback.
 
