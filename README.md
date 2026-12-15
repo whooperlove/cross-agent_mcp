@@ -1066,10 +1066,10 @@ a call with neither is refused before any of this runs, even when a pin exists (
      - Grok:   ~/.grok/sessions/<percent-encoded cwd>/<session-id>/summary.json (+ updates.jsonl)
                session_kind != 'subagent' (a subagent's conversation is filed in the same store)
                the folder is named for the directory, so a scope is decided without opening sessions
-      - OpenCode: one SQLite database, read-only: ~/.local/share/opencode/opencode.db
-                (CROSS_AGENT_OPENCODE_DB points elsewhere)
-                parent_id IS NULL (subagent sessions are children of the one to deliver into)
-                and time_archived IS NULL; ids are `ses_...` and case-sensitive
+     - OpenCode: one SQLite database, read-only: ~/.local/share/opencode/opencode.db
+                 (CROSS_AGENT_OPENCODE_DB points elsewhere)
+                 parent_id IS NULL (subagent sessions are children of the one to deliver into)
+                 and time_archived IS NULL; ids are `ses_...` and case-sensitive
      - Only counted as "active" if its last record falls within the active window (default 240 min)
      - Sort priority: ① directory match (exact > subdirectory > parent) ② most recently recorded
        Parent directories are only candidates under scope='tree' — since the home directory
